@@ -86,7 +86,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
-    implementation(libs.libadb.android)
+    implementation(project(":libadb"))
     implementation(libs.conscrypt.android)
     implementation(libs.bouncycastle.bcpkix)
 

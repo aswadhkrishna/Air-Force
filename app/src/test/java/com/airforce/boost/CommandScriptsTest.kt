@@ -62,6 +62,12 @@ class CommandScriptsTest {
             .joinToString("\n") { it.command }
         assertTrue(connectedSteps.contains("ble_scan_always_enabled 0"))
         assertFalse(connectedSteps.contains("svc bluetooth disable"))
+
+        val preserveWifiSteps = CommandScripts.buildRadioOffOnSteps(btConnected = true, preserveWifi = true)
+            .joinToString("\n") { it.command }
+        assertFalse(preserveWifiSteps.contains("svc wifi disable"))
+        assertFalse(preserveWifiSteps.contains("wifi_on 0"))
+        assertTrue(preserveWifiSteps.contains("wifi_scan_always_enabled 0"))
     }
 
     @Test

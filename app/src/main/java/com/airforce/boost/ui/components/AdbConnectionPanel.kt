@@ -35,6 +35,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.airforce.boost.model.AdbConnectionState
+import com.airforce.boost.shell.AdbEndpointFormState
 import com.airforce.boost.ui.theme.AirForceColors
 
 @Composable
@@ -125,30 +127,64 @@ fun AdbConnectionPanel(
 ) {
     val context = LocalContext.current
     var hostInput by rememberSaveable { mutableStateOf("127.0.0.1") }
-    var hostTouched by rememberSaveable { mutableStateOf(false) }
+    var hostManualOverride by rememberSaveable { mutableStateOf(false) }
+    var lastSyncedHost by rememberSaveable { mutableStateOf("") }
     var pairingPortInput by rememberSaveable { mutableStateOf("") }
-    var pairingPortTouched by rememberSaveable { mutableStateOf(false) }
+    var pairingPortManualOverride by rememberSaveable { mutableStateOf(false) }
+    var lastSyncedPairingPort by rememberSaveable { mutableStateOf<Int?>(null) }
     var pairingCodeInput by rememberSaveable { mutableStateOf("") }
     var connectPortInput by rememberSaveable { mutableStateOf("") }
-    var connectPortTouched by rememberSaveable { mutableStateOf(false) }
+    var connectPortManualOverride by rememberSaveable { mutableStateOf(false) }
+    var lastSyncedConnectPort by rememberSaveable { mutableStateOf<Int?>(null) }
+
+    var hostFocused by remember { mutableStateOf(false) }
+    var pairingPortFocused by remember { mutableStateOf(false) }
+    var connectPortFocused by remember { mutableStateOf(false) }
     var settingsLaunchError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(adbState.discoveredHost) {
-        if (!hostTouched && adbState.discoveredHost.isNotEmpty()) {
-            hostInput = adbState.discoveredHost
-        }
+    fun currentFormState() = AdbEndpointFormState(
+        hostInput = hostInput,
+        hostManualOverride = hostManualOverride,
+        pairingPortInput = pairingPortInput,
+        pairingPortManualOverride = pairingPortManualOverride,
+        pairingCodeInput = pairingCodeInput,
+        connectPortInput = connectPortInput,
+        connectPortManualOverride = connectPortManualOverride,
+        lastSyncedHost = lastSyncedHost,
+        lastSyncedPairingPort = lastSyncedPairingPort,
+        lastSyncedConnectPort = lastSyncedConnectPort
+    )
+
+    fun applyFormState(next: AdbEndpointFormState) {
+        hostInput = next.hostInput
+        hostManualOverride = next.hostManualOverride
+        lastSyncedHost = next.lastSyncedHost
+        pairingPortInput = next.pairingPortInput
+        pairingPortManualOverride = next.pairingPortManualOverride
+        lastSyncedPairingPort = next.lastSyncedPairingPort
+        pairingCodeInput = next.pairingCodeInput
+        connectPortInput = next.connectPortInput
+        connectPortManualOverride = next.connectPortManualOverride
+        lastSyncedConnectPort = next.lastSyncedConnectPort
     }
-    LaunchedEffect(adbState.discoveredPairingPort) {
-        val port = adbState.discoveredPairingPort
-        if (!pairingPortTouched && port != null) {
-            pairingPortInput = port.toString()
-        }
-    }
-    LaunchedEffect(adbState.discoveredConnectPort) {
-        val port = adbState.discoveredConnectPort
-        if (!connectPortTouched && port != null) {
-            connectPortInput = port.toString()
-        }
+
+    LaunchedEffect(
+        adbState.discoveredHost,
+        adbState.discoveredPairingPort,
+        adbState.discoveredConnectPort,
+        adbState.isScanningMdns,
+        hostFocused,
+        pairingPortFocused,
+        connectPortFocused
+    ) {
+        applyFormState(
+            currentFormState().syncWithDiscovery(
+                adbState = adbState,
+                hostFocused = hostFocused,
+                pairingPortFocused = pairingPortFocused,
+                connectPortFocused = connectPortFocused
+            )
+        )
     }
 
     val isBusy = adbState.isPairing || adbState.isConnecting
@@ -222,12 +258,21 @@ fun AdbConnectionPanel(
                     fontSize = 11.sp,
                     color = AirForceColors.TextSecondary
                 )
+                val transportHint = if (adbState.discoveredConnectTransport.isNotEmpty()) " (${adbState.discoveredConnectTransport})" else ""
                 Text(
-                    text = "Pairing Port: ${adbState.discoveredPairingPort?.toString() ?: "--"}  |  Connect Port: ${adbState.discoveredConnectPort?.toString() ?: "--"}",
+                    text = "Pairing Port: ${adbState.discoveredPairingPort?.toString() ?: "--"}  |  Connect Port: ${adbState.discoveredConnectPort?.toString() ?: "--"}$transportHint",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     color = AirForceColors.TextSecondary
                 )
+                if (adbState.isPaired) {
+                    Text(
+                        text = "Pairing Confirmed: ${adbState.pairedEndpoint.ifEmpty { "Device trusts Air-Force key" }}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = AirForceColors.TacticalEmerald
+                    )
+                }
             }
         }
 
@@ -293,13 +338,12 @@ fun AdbConnectionPanel(
 
         OutlinedTextField(
             value = hostInput,
-            onValueChange = {
-                hostTouched = true
-                hostInput = it
-            },
+            onValueChange = { applyFormState(currentFormState().withHostChanged(it)) },
             label = { Text("Device IP / Host") },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { hostFocused = it.isFocused }
         )
 
         Row(
@@ -308,18 +352,17 @@ fun AdbConnectionPanel(
         ) {
             OutlinedTextField(
                 value = pairingPortInput,
-                onValueChange = {
-                    pairingPortTouched = true
-                    pairingPortInput = it.filter { ch -> ch.isDigit() }
-                },
+                onValueChange = { applyFormState(currentFormState().withPairingPortChanged(it)) },
                 label = { Text("Pairing Port") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .onFocusChanged { pairingPortFocused = it.isFocused }
             )
             OutlinedTextField(
                 value = pairingCodeInput,
-                onValueChange = { pairingCodeInput = it.filter { ch -> ch.isDigit() }.take(6) },
+                onValueChange = { applyFormState(currentFormState().withPairingCodeChanged(it)) },
                 label = { Text("6-Digit Code") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -329,7 +372,8 @@ fun AdbConnectionPanel(
 
         Button(
             onClick = {
-                onPairAndConnect(hostInput, pairingPortInput, pairingCodeInput, connectPortInput)
+                val explicitConnectPort = if (connectPortManualOverride) connectPortInput else ""
+                onPairAndConnect(hostInput, pairingPortInput, pairingCodeInput, explicitConnectPort)
             },
             enabled = !isBusy,
             modifier = Modifier.fillMaxWidth(),
@@ -362,14 +406,13 @@ fun AdbConnectionPanel(
         ) {
             OutlinedTextField(
                 value = connectPortInput,
-                onValueChange = {
-                    connectPortTouched = true
-                    connectPortInput = it.filter { ch -> ch.isDigit() }
-                },
+                onValueChange = { applyFormState(currentFormState().withConnectPortChanged(it)) },
                 label = { Text("Connect Port (e.g. 5555)") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .onFocusChanged { connectPortFocused = it.isFocused }
             )
             OutlinedButton(
                 onClick = { onConnectDirect(hostInput, connectPortInput) },
@@ -377,6 +420,17 @@ fun AdbConnectionPanel(
                 border = BorderStroke(1.dp, AirForceColors.AfterburnerCyan)
             ) {
                 Text("Connect")
+            }
+        }
+
+        val discoveredConnect = adbState.discoveredConnectPort
+        if (discoveredConnect != null && connectPortManualOverride && connectPortInput != discoveredConnect.toString()) {
+            OutlinedButton(
+                onClick = { applyFormState(currentFormState().applyDiscoveredConnectPort(discoveredConnect)) },
+                modifier = Modifier.fillMaxWidth(),
+                border = BorderStroke(1.dp, AirForceColors.AfterburnerCyan.copy(alpha = 0.5f))
+            ) {
+                Text("Use live mDNS port ($discoveredConnect)")
             }
         }
 

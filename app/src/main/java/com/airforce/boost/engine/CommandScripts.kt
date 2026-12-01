@@ -205,7 +205,7 @@ object CommandScripts {
         return steps
     }
 
-    fun buildRadioOffOnSteps(btConnected: Boolean): List<CommandStep> {
+    fun buildRadioOffOnSteps(btConnected: Boolean, preserveWifi: Boolean = false): List<CommandStep> {
         val btStep = if (!btConnected) {
             CommandStep(
                 "Bluetooth OFF (no active headset detected)",
@@ -218,15 +218,24 @@ object CommandScripts {
             )
         }
 
+        val wifiStep = if (preserveWifi) {
+            CommandStep(
+                "Keep WiFi ON for Wireless ADB & disable background scan",
+                "settings put global wifi_scan_always_enabled 0 && settings put global wifi_wakeup_enabled 0"
+            )
+        } else {
+            CommandStep(
+                "Turn WiFi OFF (eliminate 2.4/5GHz radio interference)",
+                "svc wifi disable && settings put global wifi_on 0 && settings put global wifi_scan_always_enabled 0"
+            )
+        }
+
         return listOf(
             CommandStep(
                 "Keep Mobile Data ON explicitly",
                 "svc data enable && settings put global mobile_data 1"
             ),
-            CommandStep(
-                "Turn WiFi OFF (eliminate 2.4/5GHz radio interference)",
-                "svc wifi disable && settings put global wifi_on 0 && settings put global wifi_scan_always_enabled 0"
-            ),
+            wifiStep,
             btStep,
             CommandStep(
                 "Turn NFC OFF",
@@ -247,24 +256,34 @@ object CommandScripts {
         )
     }
 
-    fun buildRadioOffOffSteps(): List<CommandStep> = listOf(
-        CommandStep(
-            "Restore WiFi & background scan",
-            "svc wifi enable && settings put global wifi_on 1 && settings put global wifi_scan_always_enabled 1"
-        ),
-        CommandStep(
-            "Restore Bluetooth & BLE scan",
-            "svc bluetooth enable && settings put global bluetooth_on 1 && settings put global ble_scan_always_enabled 1"
-        ),
-        CommandStep(
-            "Restore NFC & GPS high-accuracy mode",
-            "svc nfc enable && settings put secure location_mode 3 && settings put global location_global_kill_switch 0"
-        ),
-        CommandStep(
-            "Restore automatic mobile network mode & WiFi wakeup",
-            "settings put global preferred_network_mode 9 && settings put global wifi_wakeup_enabled 1"
+    fun buildRadioOffOffSteps(restoreWifi: Boolean = true): List<CommandStep> {
+        val wifiRestoreStep = if (restoreWifi) {
+            CommandStep(
+                "Restore WiFi & background scan",
+                "svc wifi enable && settings put global wifi_on 1 && settings put global wifi_scan_always_enabled 1"
+            )
+        } else {
+            CommandStep(
+                "Restore WiFi background scan",
+                "settings put global wifi_scan_always_enabled 1"
+            )
+        }
+        return listOf(
+            wifiRestoreStep,
+            CommandStep(
+                "Restore Bluetooth & BLE scan",
+                "svc bluetooth enable && settings put global bluetooth_on 1 && settings put global ble_scan_always_enabled 1"
+            ),
+            CommandStep(
+                "Restore NFC & GPS high-accuracy mode",
+                "svc nfc enable && settings put secure location_mode 3 && settings put global location_global_kill_switch 0"
+            ),
+            CommandStep(
+                "Restore automatic mobile network mode & WiFi wakeup",
+                "settings put global preferred_network_mode 9 && settings put global wifi_wakeup_enabled 1"
+            )
         )
-    )
+    }
 
     fun buildLaunchGameCommand(config: BoostConfig): String {
         val pkg = sanitizeIdentifier(config.targetPackage, "com.krafton.bgmilite")

@@ -19,6 +19,8 @@ data class AdbConnectionState(
     val isConnected: Boolean = false,
     val isConnecting: Boolean = false,
     val isPairing: Boolean = false,
+    val isPaired: Boolean = false,
+    val pairedEndpoint: String = "",
     val isScanningMdns: Boolean = false,
     val connectedHost: String = "",
     val connectedPort: Int = -1,
@@ -26,6 +28,7 @@ data class AdbConnectionState(
     val discoveredHost: String = "",
     val discoveredPairingPort: Int? = null,
     val discoveredConnectPort: Int? = null,
+    val discoveredConnectTransport: String = "",
     val statusMessage: String = "ADB not connected",
     val lastError: String? = null
 )
