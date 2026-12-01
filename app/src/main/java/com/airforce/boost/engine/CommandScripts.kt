@@ -278,13 +278,15 @@ object CommandScripts {
 
     fun parseThermalTemperature(thermalOutput: String, sensorName: String): Float? {
         val halIndex = thermalOutput.indexOf("Current temperatures from HAL:")
-        val section = if (halIndex >= 0) {
-            thermalOutput.substring(halIndex).lines().take(25).joinToString("\n")
+        val lines = if (halIndex >= 0) {
+            thermalOutput.substring(halIndex).lines().take(25)
         } else {
-            thermalOutput
+            thermalOutput.lines()
         }
-        val regex = Regex("""mName=${Regex.escape(sensorName)}\b.*?mValue=([0-9]+(?:\.[0-9]+)?)""")
-        return regex.find(section)?.groupValues?.getOrNull(1)?.toFloatOrNull()
+        val nameRegex = Regex("""\bmName=${Regex.escape(sensorName)}\b""")
+        val valueRegex = Regex("""\bmValue=([0-9]+(?:\.[0-9]+)?)""")
+        val matchingLine = lines.firstOrNull { nameRegex.containsMatchIn(it) } ?: return null
+        return valueRegex.find(matchingLine)?.groupValues?.getOrNull(1)?.toFloatOrNull()
     }
 
     fun parseThermalLevel(thermalOutput: String): Int {
