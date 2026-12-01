@@ -696,36 +696,45 @@ class DirectAdbManager internal constructor(
     private class LibAdbTransportBackend(
         private val context: Context,
         private val logger: (tag: String, level: LogLevel, message: String) -> Unit
-    ) : AbsAdbConnectionManager(), AdbTransportBackend {
+    ) : AdbTransportBackend {
 
         private val privateKey: PrivateKey
         private val certificate: Certificate
+        private val manager: AbsAdbConnectionManager
 
         init {
-            setApi(Build.VERSION.SDK_INT)
-            setTimeout(12, TimeUnit.SECONDS)
-            setThrowOnUnauthorised(false)
-
             val loadedOrCreated = loadOrCreateKeyPair()
             privateKey = loadedOrCreated.first
             certificate = loadedOrCreated.second
+
+            manager = object : AbsAdbConnectionManager() {
+                override fun getPrivateKey(): PrivateKey = privateKey
+                override fun getCertificate(): Certificate = certificate
+                override fun getDeviceName(): String = "AirForce@${Build.MODEL}"
+            }.apply {
+                setApi(Build.VERSION.SDK_INT)
+                setTimeout(12, TimeUnit.SECONDS)
+                setThrowOnUnauthorised(false)
+            }
         }
 
-        override fun getPrivateKey(): PrivateKey = privateKey
-        override fun getCertificate(): Certificate = certificate
-        override fun getDeviceName(): String = "AirForce@${Build.MODEL}"
+        override val isConnected: Boolean
+            get() = manager.isConnected
 
-        override fun connect(host: String, port: Int): Boolean = super<AbsAdbConnectionManager>.connect(host, port)
+        override val hostAddress: String
+            get() = manager.hostAddress
+
+        override fun connect(host: String, port: Int): Boolean = manager.connect(host, port)
 
         override fun pair(host: String, port: Int, pairingCode: String): Boolean =
-            super<AbsAdbConnectionManager>.pair(host, port, pairingCode)
+            manager.pair(host, port, pairingCode)
 
         override fun disconnect() {
-            super<AbsAdbConnectionManager>.disconnect()
+            manager.disconnect()
         }
 
         override fun openStream(destination: String): AdbStreamHandle {
-            val stream: AdbStream = super<AbsAdbConnectionManager>.openStream(destination)
+            val stream: AdbStream = manager.openStream(destination)
             return object : AdbStreamHandle {
                 override val isClosed: Boolean get() = stream.isClosed
                 override val isPendingClose: Boolean get() = stream.isPendingClose
