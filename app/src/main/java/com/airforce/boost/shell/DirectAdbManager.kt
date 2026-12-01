@@ -12,7 +12,8 @@ import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.bouncycastle.asn1.x500.X500Name
@@ -528,6 +530,7 @@ class DirectAdbManager internal constructor(
         return Result.success(msg)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun execShell(command: String, timeoutMs: Long = 15_000L): ShellResult = withContext(Dispatchers.IO) {
         if (!transport.isConnected) {
             syncConnectionState()
@@ -543,13 +546,6 @@ class DirectAdbManager internal constructor(
         val legacyMarker = "__AF_EXIT_${System.nanoTime()}__"
         val timedOut = AtomicBoolean(false)
         val callerCancelled = AtomicBoolean(false)
-        val callerJob = currentCoroutineContext()[Job]
-        val cancelRegistration = callerJob?.invokeOnCompletion { cause ->
-            if (cause != null && !timedOut.get()) {
-                callerCancelled.set(true)
-                runCatching { stream?.close() }
-            }
-        }
 
         try {
             stream = try {
@@ -562,12 +558,7 @@ class DirectAdbManager internal constructor(
 
             val activeStream = stream
             val result = coroutineScope {
-                val watchdog = launch {
-                    delay(timeoutMs)
-                    timedOut.set(true)
-                    runCatching { activeStream.close() }
-                }
-                try {
+                val readerJob = async(Dispatchers.IO) {
                     if (usingV2) {
                         if (!activeStream.isClosed && !activeStream.isPendingClose) {
                             AdbShellV2Protocol.tryCloseStdin(activeStream.openOutputStream())
@@ -577,8 +568,34 @@ class DirectAdbManager internal constructor(
                         val raw = activeStream.openInputStream().bufferedReader().use { it.readText() }
                         AdbShellV2Protocol.parseLegacyShellOutput(raw, legacyMarker)
                     }
+                }
+                val watchdog = launch {
+                    delay(timeoutMs)
+                    timedOut.set(true)
+                    runCatching { activeStream.close() }
+                }
+                try {
+                    suspendCancellableCoroutine { cont ->
+                        cont.invokeOnCancellation {
+                            if (!timedOut.get()) {
+                                callerCancelled.set(true)
+                            }
+                            runCatching { activeStream.close() }
+                            readerJob.cancel()
+                        }
+                        readerJob.invokeOnCompletion { err ->
+                            if (cont.isActive) {
+                                if (err != null) {
+                                    cont.resumeWith(Result.failure(err))
+                                } else {
+                                    cont.resumeWith(Result.success(readerJob.getCompleted()))
+                                }
+                            }
+                        }
+                    }
                 } finally {
                     watchdog.cancel()
+                    readerJob.cancel()
                 }
             }
 
@@ -611,7 +628,6 @@ class DirectAdbManager internal constructor(
             syncConnectionState()
             return@withContext ShellResult(exitCode = -1, stdout = "", stderr = errMsg)
         } finally {
-            cancelRegistration?.dispose()
             runCatching { stream?.close() }
         }
     }

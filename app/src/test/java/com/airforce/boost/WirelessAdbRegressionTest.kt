@@ -235,8 +235,9 @@ class WirelessAdbRegressionTest {
             logger = { _, _, _ -> }
         )
         manager.startMdnsDiscovery()
-        callbacksRef!!.onPairingDiscovered("10.70.151.147", 45375)
-        callbacksRef!!.onConnectDiscovered("10.70.151.147", 46773, true)
+        val cb = requireNotNull(callbacksRef)
+        cb.onPairingDiscovered("10.70.151.147", 45375)
+        cb.onConnectDiscovered("10.70.151.147", 46773, true)
 
         val badConnect = manager.connectDirect("10.70.151.147", "45375")
         assertTrue(badConnect.isFailure)
