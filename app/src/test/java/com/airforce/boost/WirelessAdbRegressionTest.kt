@@ -518,7 +518,7 @@ class WirelessAdbRegressionTest {
     private class FakeAdbBackend(
         private val pairBehavior: (String, Int, String) -> Boolean = { _, _, _ -> true },
         private val connectBehavior: (String, Int) -> Boolean = { _, _ -> true },
-        private val streamFactory: (String) -> DirectAdbManager.AdbStreamHandle
+        private val streamFactory: (String) -> DirectAdbManager.AdbStreamHandle = { FakeStream(ByteArray(0)) }
     ) : DirectAdbManager.AdbTransportBackend {
         @Volatile
         private var connected = false
