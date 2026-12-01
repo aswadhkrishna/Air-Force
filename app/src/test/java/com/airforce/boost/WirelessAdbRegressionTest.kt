@@ -5,6 +5,7 @@ import com.airforce.boost.shell.AdbEndpointFormState
 import com.airforce.boost.shell.AdbShellV2Protocol
 import com.airforce.boost.shell.DirectAdbManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -375,7 +376,7 @@ class WirelessAdbRegressionTest {
         val manager = newManager(backend)
         assertTrue(manager.connectDirect("10.70.151.147", "46773").isSuccess)
 
-        val job = async {
+        val job = async(Dispatchers.Default) {
             manager.execShell("logcat", timeoutMs = 30_000L)
         }
         assertTrue("Stream should open", streamOpened.await(2, TimeUnit.SECONDS))
