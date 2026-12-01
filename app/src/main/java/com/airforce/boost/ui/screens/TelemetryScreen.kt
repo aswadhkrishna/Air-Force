@@ -39,6 +39,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.airforce.boost.model.FindingSeverity
 import com.airforce.boost.ui.AirForceViewModel
 import com.airforce.boost.ui.components.MetricTile
+import com.airforce.boost.ui.components.OperationStatusBanner
+import com.airforce.boost.ui.components.ProbeErrorsCard
 import com.airforce.boost.ui.components.SectionHeader
 import com.airforce.boost.ui.components.StatusPill
 import com.airforce.boost.ui.components.TacticalCard
@@ -50,6 +52,7 @@ fun TelemetryScreen(viewModel: AirForceViewModel) {
     val history by viewModel.sessionHistory.collectAsStateWithLifecycle()
     val isWatching by viewModel.isWatching.collectAsStateWithLifecycle()
     val report by viewModel.diagnosticReport.collectAsStateWithLifecycle()
+    val operationStatus by viewModel.operationStatus.collectAsStateWithLifecycle()
 
     val thermalColor = when {
         telemetry.thermalLevel >= 3 -> AirForceColors.ThermalCrimson
@@ -152,6 +155,25 @@ fun TelemetryScreen(viewModel: AirForceViewModel) {
                         Text("Root-Cause Report")
                     }
                 }
+            }
+        }
+
+        if (operationStatus != null) {
+            val status = operationStatus!!
+            item {
+                OperationStatusBanner(
+                    status = status,
+                    onDismiss = viewModel::dismissOperationStatus
+                )
+            }
+        }
+
+        if (telemetry.probeErrors.isNotEmpty()) {
+            item {
+                ProbeErrorsCard(
+                    title = "Telemetry Probe Errors (${telemetry.probeErrors.size})",
+                    errors = telemetry.probeErrors
+                )
             }
         }
 

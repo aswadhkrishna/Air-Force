@@ -22,6 +22,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,6 +37,7 @@ import com.airforce.boost.model.ExecutionMode
 import com.airforce.boost.model.GameTarget
 import com.airforce.boost.model.LogLevel
 import com.airforce.boost.ui.AirForceViewModel
+import com.airforce.boost.ui.components.AdbConnectionPanel
 import com.airforce.boost.ui.components.ModuleToggleRow
 import com.airforce.boost.ui.components.SectionHeader
 import com.airforce.boost.ui.components.TacticalCard
@@ -46,8 +48,14 @@ import com.airforce.boost.ui.theme.AirForceColors
 fun SettingsLogsScreen(viewModel: AirForceViewModel) {
     val config by viewModel.config.collectAsStateWithLifecycle()
     val privilege by viewModel.privilegeState.collectAsStateWithLifecycle()
+    val adbState by viewModel.adbState.collectAsStateWithLifecycle()
     val logs by viewModel.logs.collectAsStateWithLifecycle()
     var customPkgInput by remember(config.targetPackage) { mutableStateOf(config.targetPackage) }
+
+    DisposableEffect(Unit) {
+        viewModel.startAdbMdns()
+        onDispose { viewModel.stopAdbMdns() }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -187,10 +195,29 @@ fun SettingsLogsScreen(viewModel: AirForceViewModel) {
         }
 
         item {
+            TacticalCard(borderColor = AirForceColors.AfterburnerCyan.copy(alpha = 0.45f)) {
+                SectionHeader(
+                    title = "In-App Wireless ADB Connection",
+                    subtitle = "Pair via Wireless Debugging 6-digit code or connect directly via Host:Port (UID 2000)"
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                AdbConnectionPanel(
+                    adbState = adbState,
+                    onStartMdns = viewModel::startAdbMdns,
+                    onStopMdns = viewModel::stopAdbMdns,
+                    onPairAndConnect = viewModel::pairAndConnectAdb,
+                    onConnectDirect = viewModel::connectAdbDirect,
+                    onAutoConnect = viewModel::autoConnectAdb,
+                    onDisconnect = viewModel::disconnectAdb
+                )
+            }
+        }
+
+        item {
             TacticalCard {
                 SectionHeader(
                     title = "Privilege Execution Backend",
-                    subtitle = "Shizuku runs commands as UID 2000 (identical to ADB shell without root)"
+                    subtitle = "Auto prefers Direct ADB -> Shizuku -> Root -> Local. Selecting a specific mode fails loudly if unavailable."
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

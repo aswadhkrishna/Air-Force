@@ -18,7 +18,9 @@ import com.airforce.boost.model.BoostConfig
 import com.airforce.boost.model.DiagnosticReport
 import com.airforce.boost.model.ExecutionBackend
 import com.airforce.boost.model.LogLevel
+import com.airforce.boost.model.OperationStatus
 import com.airforce.boost.model.RadioStatus
+import com.airforce.boost.model.ShellResult
 import com.airforce.boost.model.TelemetrySnapshot
 import com.airforce.boost.shell.CommandExecutor
 import kotlinx.coroutines.CoroutineScope
@@ -71,6 +73,9 @@ class AirForceRepository(
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val _operationStatus = MutableStateFlow<OperationStatus?>(null)
+    val operationStatus: StateFlow<OperationStatus?> = _operationStatus.asStateFlow()
 
     private var watchJob: Job? = null
 
@@ -128,6 +133,31 @@ class AirForceRepository(
         }
     }
 
+    fun dismissOperationStatus() {
+        _operationStatus.value = null
+    }
+
+    private suspend fun executeStepsCollectErrors(
+        tag: String,
+        steps: List<CommandStep>
+    ): Pair<Int, List<String>> {
+        var succeeded = 0
+        val failures = mutableListOf<String>()
+        for (step in steps) {
+            executor.log(tag, LogLevel.INFO, "[+] ${step.label}")
+            val res = executor.exec(step.command, logTag = "CMD")
+            if (res.isSuccess) {
+                succeeded++
+            } else {
+                val err = res.combinedOutput.lines().firstOrNull { it.isNotBlank() }
+                    ?: "Exit code ${res.exitCode}"
+                failures += "${step.label}: $err"
+                executor.log(tag, LogLevel.ERROR, "[FAIL] ${step.label} -> $err")
+            }
+        }
+        return succeeded to failures
+    }
+
     suspend fun activateBoost(launchGame: Boolean) {
         if (_isBusy.value) return
         _isBusy.value = true
@@ -135,36 +165,78 @@ class AirForceRepository(
             val priv = executor.privilegeState.value
             val isRoot = priv.activeBackend == ExecutionBackend.ROOT || priv.rootAvailable
             val cfg = _config.value
+            val now = timeFormat.format(Date())
             executor.log("BOOST", LogLevel.INFO, "Activating Air-Force Pro Gaming Suite (${priv.activeBackend.label})...")
 
             if (!priv.isPrivileged) {
                 executor.log(
                     "BOOST",
                     LogLevel.WARN,
-                    "Running without Shizuku/Root — system settings tweaks require Shizuku permission."
+                    "No ADB/Shizuku/Root active (${priv.activeBackend.label}) — privileged commands will fail with real OS errors."
                 )
             }
 
             val steps = CommandScripts.buildBoostOnSteps(cfg, isRoot)
-            for (step in steps) {
-                executor.log("BOOST", LogLevel.INFO, "[+] ${step.label}")
-                executor.exec(step.command, logTag = "CMD")
-            }
+            val (succeeded, failures) = executeStepsCollectErrors("BOOST", steps)
 
+            var launchFailure: String? = null
             if (launchGame) {
                 executor.log("LAUNCH", LogLevel.INFO, "Launching ${cfg.targetPackage}...")
                 val launchedViaIntent = launchGameViaAndroid(cfg.targetPackage)
                 if (!launchedViaIntent) {
-                    executor.exec(CommandScripts.buildLaunchGameCommand(cfg), logTag = "LAUNCH")
+                    val launchRes = executor.exec(CommandScripts.buildLaunchGameCommand(cfg), logTag = "LAUNCH")
+                    if (!launchRes.isSuccess) {
+                        val err = launchRes.combinedOutput.ifEmpty { "Exit code ${launchRes.exitCode}" }
+                        launchFailure = "Game launch (${cfg.targetPackage}): $err"
+                        executor.log("LAUNCH", LogLevel.ERROR, launchFailure)
+                    }
                 }
             }
 
+            var radioFailures: List<String> = emptyList()
             if (cfg.autoRadioOffOnBoost) {
-                activateRadioOffInternal()
+                val (_, rFails) = activateRadioOffInternal()
+                radioFailures = rFails
             }
 
-            _boostActive.value = true
-            executor.log("BOOST", LogLevel.SUCCESS, "BOOST & THERMAL OPTIMIZER ACTIVATED!")
+            val allFailures = failures + listOfNotNull(launchFailure) + radioFailures
+            val boostActivated = succeeded > 0 && failures.size < steps.size
+            _boostActive.value = boostActivated
+
+            when {
+                allFailures.isEmpty() -> {
+                    executor.log("BOOST", LogLevel.SUCCESS, "BOOST ACTIVATED ($succeeded/${steps.size} steps succeeded)")
+                    _operationStatus.value = OperationStatus(
+                        isError = false,
+                        isPartial = false,
+                        title = "BOOST ACTIVATED (${priv.activeBackend.label})",
+                        details = "All $succeeded boost steps succeeded.",
+                        timestamp = now
+                    )
+                }
+                succeeded == 0 -> {
+                    val detailText = allFailures.joinToString("\n• ", prefix = "• ")
+                    executor.log("BOOST", LogLevel.ERROR, "BOOST FAILED (0/${steps.size} steps succeeded)")
+                    _operationStatus.value = OperationStatus(
+                        isError = true,
+                        isPartial = false,
+                        title = "BOOST FAILED ($succeeded/${steps.size} succeeded)",
+                        details = detailText,
+                        timestamp = now
+                    )
+                }
+                else -> {
+                    val detailText = allFailures.joinToString("\n• ", prefix = "• ")
+                    executor.log("BOOST", LogLevel.WARN, "BOOST PARTIAL ($succeeded/${steps.size} succeeded, ${allFailures.size} failed)")
+                    _operationStatus.value = OperationStatus(
+                        isError = false,
+                        isPartial = true,
+                        title = "BOOST PARTIAL ($succeeded/${steps.size} succeeded, ${allFailures.size} failed)",
+                        details = detailText,
+                        timestamp = now
+                    )
+                }
+            }
             refreshTelemetrySnapshot()
         } finally {
             _isBusy.value = false
@@ -178,25 +250,55 @@ class AirForceRepository(
             val priv = executor.privilegeState.value
             val isRoot = priv.activeBackend == ExecutionBackend.ROOT || priv.rootAvailable
             val cfg = _config.value
+            val now = timeFormat.format(Date())
             executor.log("COOL-DOWN", LogLevel.INFO, "Restoring standard mode & triggering rapid thermal cool-down...")
 
+            var radioFailures: List<String> = emptyList()
             if (cfg.autoRadioOffOnBoost || _radioOffActive.value) {
-                restoreRadioOffInternal()
+                val (_, rFails) = restoreRadioOffInternal()
+                radioFailures = rFails
             }
 
             val steps = CommandScripts.buildBoostOffSteps(cfg, isRoot)
-            for (step in steps) {
-                executor.log("COOL-DOWN", LogLevel.INFO, "[+] ${step.label}")
-                executor.exec(step.command, logTag = "CMD")
+            val (succeeded, failures) = executeStepsCollectErrors("COOL-DOWN", steps)
+            val allFailures = failures + radioFailures
+
+            if (succeeded > 0) {
+                _boostActive.value = false
             }
 
-            _boostActive.value = false
             val snap = refreshTelemetrySnapshot()
-            executor.log(
-                "COOL-DOWN",
-                LogLevel.SUCCESS,
-                "Cool-Down active — CPU: ${snap.cpuTempC ?: "N/A"}°C | Skin: ${snap.skinTempC ?: "N/A"}°C"
-            )
+            when {
+                allFailures.isEmpty() -> {
+                    val msg = "Restored ($succeeded/${steps.size}) — CPU: ${snap.cpuTempC ?: "N/A"}°C | Skin: ${snap.skinTempC ?: "N/A"}°C"
+                    executor.log("COOL-DOWN", LogLevel.SUCCESS, msg)
+                    _operationStatus.value = OperationStatus(
+                        isError = false,
+                        title = "COOL-DOWN & RESTORE COMPLETE",
+                        details = msg,
+                        timestamp = now
+                    )
+                }
+                succeeded == 0 -> {
+                    executor.log("COOL-DOWN", LogLevel.ERROR, "COOL-DOWN FAILED (0/${steps.size} steps succeeded)")
+                    _operationStatus.value = OperationStatus(
+                        isError = true,
+                        title = "RESTORE FAILED (0/${steps.size} succeeded)",
+                        details = allFailures.joinToString("\n• ", prefix = "• "),
+                        timestamp = now
+                    )
+                }
+                else -> {
+                    executor.log("COOL-DOWN", LogLevel.WARN, "COOL-DOWN PARTIAL ($succeeded/${steps.size} succeeded)")
+                    _operationStatus.value = OperationStatus(
+                        isError = false,
+                        isPartial = true,
+                        title = "RESTORE PARTIAL ($succeeded/${steps.size} succeeded, ${allFailures.size} failed)",
+                        details = allFailures.joinToString("\n• ", prefix = "• "),
+                        timestamp = now
+                    )
+                }
+            }
         } finally {
             _isBusy.value = false
         }
@@ -206,88 +308,180 @@ class AirForceRepository(
         if (_isBusy.value) return
         _isBusy.value = true
         try {
-            activateRadioOffInternal()
+            val now = timeFormat.format(Date())
+            val (succeeded, failures) = activateRadioOffInternal()
             refreshRadioStatus()
+            if (failures.isNotEmpty()) {
+                _operationStatus.value = OperationStatus(
+                    isError = (succeeded == 0),
+                    isPartial = (succeeded > 0),
+                    title = if (succeeded == 0) "RADIO-OFF FAILED" else "RADIO-OFF PARTIAL (${failures.size} failed)",
+                    details = failures.joinToString("\n• ", prefix = "• "),
+                    timestamp = now
+                )
+            } else {
+                _operationStatus.value = OperationStatus(
+                    isError = false,
+                    title = "RADIO-OFF ACTIVATED",
+                    details = "Mobile Data ON, interfering radios disabled ($succeeded steps).",
+                    timestamp = now
+                )
+            }
         } finally {
             _isBusy.value = false
         }
     }
 
-    private suspend fun activateRadioOffInternal() {
+    private suspend fun activateRadioOffInternal(): Pair<Int, List<String>> {
         executor.log("RADIO-OFF", LogLevel.INFO, "Activating RadioOff Clean Signal Mode...")
         val currentRadio = refreshRadioStatus()
         val steps = CommandScripts.buildRadioOffOnSteps(currentRadio.btConnected)
-        for (step in steps) {
-            executor.log("RADIO-OFF", LogLevel.INFO, "[+] ${step.label}")
-            executor.exec(step.command, logTag = "CMD")
+        val (succeeded, failures) = executeStepsCollectErrors("RADIO-OFF", steps)
+        _radioOffActive.value = succeeded > 0 && failures.size < steps.size
+        if (failures.isEmpty()) {
+            executor.log("RADIO-OFF", LogLevel.SUCCESS, "RadioOff ACTIVATED — Mobile Data ON, Radio Noise Eliminated!")
+        } else {
+            executor.log("RADIO-OFF", LogLevel.WARN, "RadioOff completed with ${failures.size} failure(s)")
         }
-        _radioOffActive.value = true
-        executor.log("RADIO-OFF", LogLevel.SUCCESS, "RadioOff ACTIVATED — Mobile Data ON, Radio Noise Eliminated!")
+        return succeeded to failures
     }
 
     suspend fun restoreRadioOff() {
         if (_isBusy.value) return
         _isBusy.value = true
         try {
-            restoreRadioOffInternal()
+            val now = timeFormat.format(Date())
+            val (succeeded, failures) = restoreRadioOffInternal()
             refreshRadioStatus()
+            if (failures.isNotEmpty()) {
+                _operationStatus.value = OperationStatus(
+                    isError = (succeeded == 0),
+                    isPartial = (succeeded > 0),
+                    title = if (succeeded == 0) "RADIO RESTORE FAILED" else "RADIO RESTORE PARTIAL (${failures.size} failed)",
+                    details = failures.joinToString("\n• ", prefix = "• "),
+                    timestamp = now
+                )
+            } else {
+                _operationStatus.value = OperationStatus(
+                    isError = false,
+                    title = "RADIO RESTORED",
+                    details = "All radio settings restored ($succeeded steps).",
+                    timestamp = now
+                )
+            }
         } finally {
             _isBusy.value = false
         }
     }
 
-    private suspend fun restoreRadioOffInternal() {
+    private suspend fun restoreRadioOffInternal(): Pair<Int, List<String>> {
         executor.log("RADIO-OFF", LogLevel.INFO, "Restoring Normal Radio Mode...")
         val steps = CommandScripts.buildRadioOffOffSteps()
-        for (step in steps) {
-            executor.log("RADIO-OFF", LogLevel.INFO, "[+] ${step.label}")
-            executor.exec(step.command, logTag = "CMD")
+        val (succeeded, failures) = executeStepsCollectErrors("RADIO-OFF", steps)
+        if (succeeded > 0) {
+            _radioOffActive.value = false
         }
-        _radioOffActive.value = false
-        executor.log("RADIO-OFF", LogLevel.SUCCESS, "All radio settings restored!")
+        if (failures.isEmpty()) {
+            executor.log("RADIO-OFF", LogLevel.SUCCESS, "All radio settings restored!")
+        } else {
+            executor.log("RADIO-OFF", LogLevel.WARN, "Radio restore completed with ${failures.size} failure(s)")
+        }
+        return succeeded to failures
     }
 
     suspend fun refreshRadioStatus(): RadioStatus {
-        val wifi = executor.exec("settings get global wifi_on").stdout
-        val bt = executor.exec("settings get global bluetooth_on").stdout
-        val data = executor.exec("settings get global mobile_data").stdout
-        val loc = executor.exec("settings get secure location_mode").stdout
-        val audio = executor.exec("dumpsys audio 2>/dev/null").stdout
-        val btMgr = executor.exec("dumpsys bluetooth_manager 2>/dev/null").stdout
+        val errors = mutableListOf<String>()
+        suspend fun probe(label: String, cmd: String): String {
+            val res = executor.exec(cmd)
+            if (!res.isSuccess) {
+                val err = res.stderr.ifEmpty { "exit=${res.exitCode}" }.lines().firstOrNull().orEmpty()
+                if (err.isNotEmpty()) errors += "$label: $err"
+            }
+            return res.stdout
+        }
+
+        val wifi = probe("wifi_on", "settings get global wifi_on")
+        val bt = probe("bluetooth_on", "settings get global bluetooth_on")
+        val data = probe("mobile_data", "settings get global mobile_data")
+        val loc = probe("location_mode", "settings get secure location_mode")
+        val audio = probe("dumpsys audio", "dumpsys audio")
+        val btMgr = probe("dumpsys bluetooth_manager", "dumpsys bluetooth_manager")
+
+        if (errors.isNotEmpty()) {
+            executor.log("RADIO-OFF", LogLevel.WARN, "Radio probe error(s): ${errors.joinToString(" | ")}")
+        }
 
         val parsed = CommandScripts.parseRadioStatus(wifi, bt, data, loc, audio, btMgr)
+            .copy(probeErrors = errors)
         _radioStatus.value = parsed
         return parsed
     }
 
     suspend fun resetJankCounter() {
         val pkg = CommandScripts.sanitizeIdentifier(_config.value.targetPackage, "com.krafton.bgmilite")
-        executor.exec("dumpsys gfxinfo $pkg reset", logTag = "DIAG")
-        executor.log("DIAG", LogLevel.SUCCESS, "Jank counter reset for $pkg")
+        val now = timeFormat.format(Date())
+        val res = executor.exec("dumpsys gfxinfo $pkg reset", logTag = "DIAG")
+        if (res.isSuccess) {
+            executor.log("DIAG", LogLevel.SUCCESS, "Jank counter reset for $pkg")
+            _operationStatus.value = OperationStatus(
+                isError = false,
+                title = "JANK COUNTER RESET",
+                details = "gfxinfo reset succeeded for $pkg",
+                timestamp = now
+            )
+        } else {
+            val err = res.combinedOutput.ifEmpty { "Exit code ${res.exitCode}" }
+            executor.log("DIAG", LogLevel.ERROR, "Jank counter reset failed for $pkg: $err")
+            _operationStatus.value = OperationStatus(
+                isError = true,
+                title = "JANK RESET FAILED",
+                details = "$pkg: $err",
+                timestamp = now
+            )
+        }
     }
 
     suspend fun refreshTelemetrySnapshot(): TelemetrySnapshot {
         val pkg = CommandScripts.sanitizeIdentifier(_config.value.targetPackage, "com.krafton.bgmilite")
         val now = timeFormat.format(Date())
+        val probeErrors = mutableListOf<String>()
 
-        val thermalOut = executor.exec("dumpsys thermalservice 2>/dev/null").stdout
-        val batteryOut = executor.exec("dumpsys battery 2>/dev/null").stdout
-        val meminfoOut = executor.exec("cat /proc/meminfo 2>/dev/null").stdout
-        val gameMemOut = executor.exec("dumpsys meminfo $pkg 2>/dev/null").stdout
-        val gameModeOut = executor.exec("cmd game list-modes $pkg 2>/dev/null").stdout
-        val gfxOut = executor.exec("dumpsys gfxinfo $pkg 2>/dev/null").stdout
-        val freqsOut = executor.exec("cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null").stdout
-        val maxFreqOut = executor.exec("cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null").stdout
+        suspend fun probeRequired(label: String, cmd: String): ShellResult {
+            val res = executor.exec(cmd)
+            if (!res.isSuccess) {
+                val msg = res.stderr.ifEmpty { "exit=${res.exitCode}" }.lines().firstOrNull().orEmpty()
+                probeErrors += "$label: $msg"
+            }
+            return res
+        }
+
+        val thermalOut = probeRequired("thermalservice", "dumpsys thermalservice").stdout
+        val batteryOut = probeRequired("battery", "dumpsys battery").stdout
+        val meminfoOut = probeRequired("meminfo", "cat /proc/meminfo").stdout
+        val gameMemOut = probeRequired("game meminfo", "dumpsys meminfo $pkg").stdout
+        val gameModeOut = probeRequired("game mode", "cmd game list-modes $pkg").stdout
+        val gfxOut = probeRequired("gfxinfo", "dumpsys gfxinfo $pkg").stdout
+        val freqsOut = probeRequired("cpu freqs", "cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq").stdout
+        val maxFreqOut = executor.exec("cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq").stdout
         val gpuLoadOut = executor.exec("cat /sys/class/devfreq/13000000.mali/load 2>/dev/null || cat /sys/kernel/gpu/gpu_busy 2>/dev/null").stdout
         val gpuFreqOut = executor.exec("cat /sys/class/devfreq/13000000.mali/cur_freq 2>/dev/null").stdout
-        val pingOut = executor.exec("ping -c 2 -W 1 bgmi.krafton.com 2>/dev/null || ping -c 2 -W 1 8.8.8.8 2>/dev/null").stdout
-        val topOut = executor.exec("top -bn1 2>/dev/null | head -n 20").stdout
-        val wakeOut = executor.exec("dumpsys power 2>/dev/null | grep -E 'PARTIAL_WAKE_LOCK.*HELD' | head -5").stdout
-        val btOnOut = executor.exec("settings get global bluetooth_on 2>/dev/null").stdout
-        val audioOut = executor.exec("dumpsys audio 2>/dev/null").stdout
-        val btMgrOut = executor.exec("dumpsys bluetooth_manager 2>/dev/null").stdout
+        val pingRes = executor.exec("ping -c 2 -W 1 bgmi.krafton.com || ping -c 2 -W 1 8.8.8.8")
+        if (!pingRes.isSuccess) {
+            val msg = pingRes.stderr.ifEmpty { "ping failed (exit=${pingRes.exitCode})" }.lines().firstOrNull().orEmpty()
+            probeErrors += "ping: $msg"
+        }
+        val pingOut = pingRes.stdout
+        val topOut = probeRequired("top", "top -bn1 | head -n 20").stdout
+        val wakeOut = executor.exec("dumpsys power | grep -E 'PARTIAL_WAKE_LOCK.*HELD' | head -5").stdout
+        val btOnOut = executor.exec("settings get global bluetooth_on").stdout
+        val audioOut = executor.exec("dumpsys audio").stdout
+        val btMgrOut = executor.exec("dumpsys bluetooth_manager").stdout
 
-        // Local Android fallbacks so Battery & Thermal Level always show even without Shizuku
+        if (probeErrors.isNotEmpty()) {
+            executor.log("DIAG", LogLevel.WARN, "Telemetry probe errors: ${probeErrors.take(4).joinToString(" | ")}")
+        }
+
+        // Local Android API fallbacks (real Android BatteryManager & PowerManager APIs, never faked)
         val fallbackBattery = readLocalBattery()
         val batteryLevel = CommandScripts.parseBatteryLevel(batteryOut).let {
             if (it >= 0) it else fallbackBattery.first
@@ -326,7 +520,8 @@ class AirForceRepository(
             audioOutput = audioRoute,
             gameMode = CommandScripts.parseGameMode(gameModeOut),
             topCpuHogs = CommandScripts.parseTopCpuHogs(topOut, pkg),
-            activeWakelocks = wakeOut.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(5)
+            activeWakelocks = wakeOut.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(5),
+            probeErrors = probeErrors
         )
 
         _telemetry.value = snapshot

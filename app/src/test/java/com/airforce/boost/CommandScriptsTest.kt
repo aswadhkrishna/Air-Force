@@ -3,6 +3,9 @@ package com.airforce.boost
 import com.airforce.boost.engine.CommandScripts
 import com.airforce.boost.model.BoostConfig
 import com.airforce.boost.model.CpuHogProcess
+import com.airforce.boost.model.ExecutionBackend
+import com.airforce.boost.model.ExecutionMode
+import com.airforce.boost.model.PrivilegeState
 import com.airforce.boost.model.TelemetrySnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -137,5 +140,36 @@ class CommandScriptsTest {
         assertEquals(0, report.totalSnapshots)
         assertNull(report.topHogName)
         assertTrue(report.findings.isEmpty())
+    }
+
+    @Test
+    fun boostAndRadioSteps_doNotSwallowErrorsWithOrTrue() {
+        val cfg = BoostConfig()
+        val boostCmds = CommandScripts.buildBoostOnSteps(cfg, isRoot = false).joinToString("\n") { it.command }
+        val radioCmds = CommandScripts.buildRadioOffOnSteps(btConnected = false).joinToString("\n") { it.command }
+        assertFalse(boostCmds.contains("|| true"))
+        assertFalse(radioCmds.contains("|| true"))
+        assertFalse(radioCmds.contains("2>/dev/null"))
+    }
+
+    @Test
+    fun privilegeState_resolvesAdbBeforeShizukuAndRoot() {
+        val autoAdb = PrivilegeState(
+            adbConnected = true,
+            adbUid = 2000,
+            shizukuServiceBound = true,
+            rootAvailable = true,
+            preferredMode = ExecutionMode.AUTO
+        )
+        assertEquals(ExecutionBackend.ADB, autoAdb.activeBackend)
+        assertTrue(autoAdb.isPrivileged)
+
+        val adbDisconnectedExplicit = PrivilegeState(
+            adbConnected = false,
+            shizukuServiceBound = true,
+            preferredMode = ExecutionMode.ADB
+        )
+        assertEquals(ExecutionBackend.LOCAL, adbDisconnectedExplicit.activeBackend)
+        assertFalse(adbDisconnectedExplicit.isPrivileged)
     }
 }

@@ -32,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.airforce.boost.model.ExecutionBackend
+import com.airforce.boost.model.OperationStatus
 import com.airforce.boost.model.PrivilegeState
 import com.airforce.boost.ui.theme.AirForceColors
 
@@ -112,26 +113,27 @@ fun StatusPill(
 @Composable
 fun PrivilegeBanner(
     privilegeState: PrivilegeState,
+    onOpenAdbConnect: () -> Unit,
     onRequestShizuku: () -> Unit,
     onRefresh: () -> Unit
 ) {
     val backend = privilegeState.activeBackend
     val accent = when (backend) {
-        ExecutionBackend.SHIZUKU, ExecutionBackend.ROOT -> AirForceColors.TacticalEmerald
+        ExecutionBackend.ADB, ExecutionBackend.SHIZUKU, ExecutionBackend.ROOT -> AirForceColors.TacticalEmerald
         ExecutionBackend.LOCAL -> AirForceColors.AmberAlert
     }
 
     val statusText = when {
+        backend == ExecutionBackend.ADB ->
+            "DIRECT ADB ACTIVE • UID ${privilegeState.adbUid} (${privilegeState.adbEndpoint})"
         backend == ExecutionBackend.SHIZUKU ->
             "SHIZUKU ACTIVE • UID ${privilegeState.shizukuUid} (ADB-LEVEL)"
         backend == ExecutionBackend.ROOT ->
             "ROOT ACTIVE • UID 0 (FULL KERNEL)"
         privilegeState.shizukuRunning && !privilegeState.shizukuPermissionGranted ->
-            "SHIZUKU RUNNING — GRANT PERMISSION"
-        privilegeState.shizukuInstalled ->
-            "SHIZUKU STOPPED — START VIA WIRELESS DEBUG"
+            "SHIZUKU RUNNING — GRANT PERMISSION OR CONNECT ADB"
         else ->
-            "LOCAL SHELL ONLY — INSTALL SHIZUKU FOR FULL BOOST"
+            "LOCAL SHELL ONLY — CONNECT WIRELESS ADB FOR FULL BOOST"
     }
 
     TacticalCard(
@@ -154,23 +156,118 @@ fun PrivilegeBanner(
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))
-            if (privilegeState.shizukuRunning && !privilegeState.shizukuPermissionGranted) {
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 OutlinedButton(
-                    onClick = onRequestShizuku,
-                    border = BorderStroke(1.dp, AirForceColors.AfterburnerCyan),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AirForceColors.AfterburnerCyan)
+                    onClick = onOpenAdbConnect,
+                    border = BorderStroke(
+                        1.dp,
+                        if (privilegeState.adbConnected) AirForceColors.TacticalEmerald
+                        else AirForceColors.AfterburnerCyan
+                    ),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = if (privilegeState.adbConnected) AirForceColors.TacticalEmerald
+                        else AirForceColors.AfterburnerCyan
+                    )
                 ) {
-                    Text("Grant")
+                    Text(if (privilegeState.adbConnected) "ADB Connected" else "Connect ADB")
                 }
-            } else {
-                OutlinedButton(
-                    onClick = onRefresh,
-                    border = BorderStroke(1.dp, AirForceColors.HairlineBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AirForceColors.TextSecondary)
-                ) {
-                    Text("Scan")
+
+                if (privilegeState.shizukuRunning && !privilegeState.shizukuPermissionGranted) {
+                    OutlinedButton(
+                        onClick = onRequestShizuku,
+                        border = BorderStroke(1.dp, AirForceColors.AfterburnerCyan),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AirForceColors.AfterburnerCyan)
+                    ) {
+                        Text("Grant Shizuku")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onRefresh,
+                        border = BorderStroke(1.dp, AirForceColors.HairlineBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AirForceColors.TextSecondary)
+                    ) {
+                        Text("Scan")
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun OperationStatusBanner(
+    status: OperationStatus,
+    onDismiss: () -> Unit
+) {
+    val accent = when {
+        status.isError -> AirForceColors.ThermalCrimson
+        status.isPartial -> AirForceColors.AmberAlert
+        else -> AirForceColors.TacticalEmerald
+    }
+    TacticalCard(
+        borderColor = accent.copy(alpha = 0.65f),
+        containerColor = accent.copy(alpha = 0.08f)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "[${status.timestamp}] ${status.title}",
+                style = MaterialTheme.typography.titleMedium,
+                color = accent,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = onDismiss,
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = accent)
+            ) {
+                Text("Dismiss")
+            }
+        }
+        if (status.details.isNotBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = status.details,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = AirForceColors.TextPrimary
+            )
+        }
+    }
+}
+
+@Composable
+fun ProbeErrorsCard(
+    title: String,
+    errors: List<String>
+) {
+    if (errors.isEmpty()) return
+    TacticalCard(
+        borderColor = AirForceColors.ThermalCrimson.copy(alpha = 0.55f),
+        containerColor = AirForceColors.ThermalCrimson.copy(alpha = 0.08f)
+    ) {
+        Text(
+            text = title.uppercase(),
+            style = MaterialTheme.typography.labelMedium,
+            color = AirForceColors.ThermalCrimson,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        errors.forEach { err ->
+            Text(
+                text = "• $err",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = AirForceColors.TextPrimary,
+                modifier = Modifier.padding(vertical = 2.dp)
+            )
         }
     }
 }

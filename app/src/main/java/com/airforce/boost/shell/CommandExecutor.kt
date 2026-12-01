@@ -7,17 +7,21 @@ import android.content.pm.PackageManager
 import android.os.IBinder
 import com.airforce.boost.BuildConfig
 import com.airforce.boost.IShellService
+import com.airforce.boost.model.AdbConnectionState
 import com.airforce.boost.model.ExecutionBackend
 import com.airforce.boost.model.ExecutionMode
 import com.airforce.boost.model.LogEntry
 import com.airforce.boost.model.LogLevel
 import com.airforce.boost.model.PrivilegeState
 import com.airforce.boost.model.ShellResult
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import java.text.SimpleDateFormat
@@ -29,6 +33,8 @@ import kotlin.concurrent.thread
 
 class CommandExecutor(private val context: Context) {
 
+    private val executorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val _privilegeState = MutableStateFlow(PrivilegeState())
     val privilegeState: StateFlow<PrivilegeState> = _privilegeState.asStateFlow()
 
@@ -37,6 +43,28 @@ class CommandExecutor(private val context: Context) {
 
     private val logIdGen = AtomicLong(1L)
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    val directAdb = DirectAdbManager(context, ::log)
+    val adbState: StateFlow<AdbConnectionState> = directAdb.adbState
+
+    init {
+        executorScope.launch {
+            directAdb.adbState.collect { adb ->
+                val endpoint = if (adb.isConnected && adb.connectedHost.isNotEmpty()) {
+                    if (adb.connectedPort > 0) "${adb.connectedHost}:${adb.connectedPort}" else adb.connectedHost
+                } else {
+                    ""
+                }
+                _privilegeState.update {
+                    it.copy(
+                        adbConnected = adb.isConnected,
+                        adbUid = adb.shellUid,
+                        adbEndpoint = endpoint
+                    )
+                }
+            }
+        }
+    }
 
     @Volatile
     private var shellService: IShellService? = null
@@ -134,6 +162,14 @@ class CommandExecutor(private val context: Context) {
     }
 
     fun refreshPrivilegeState() {
+        directAdb.syncConnectionState()
+        val adb = directAdb.adbState.value
+        val adbEndpoint = if (adb.isConnected && adb.connectedHost.isNotEmpty()) {
+            if (adb.connectedPort > 0) "${adb.connectedHost}:${adb.connectedPort}" else adb.connectedHost
+        } else {
+            ""
+        }
+
         val shizukuInstalled = isPackageInstalled(SHIZUKU_PACKAGE)
         val running = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         val granted = if (running) {
@@ -147,6 +183,9 @@ class CommandExecutor(private val context: Context) {
 
         _privilegeState.update {
             it.copy(
+                adbConnected = adb.isConnected,
+                adbUid = adb.shellUid,
+                adbEndpoint = adbEndpoint,
                 shizukuInstalled = shizukuInstalled,
                 shizukuRunning = running,
                 shizukuPermissionGranted = granted,
@@ -158,6 +197,42 @@ class CommandExecutor(private val context: Context) {
         if (running && granted) {
             bindUserServiceIfReady()
         }
+    }
+
+    fun startAdbMdns() {
+        directAdb.startMdnsDiscovery()
+    }
+
+    fun stopAdbMdns() {
+        directAdb.stopMdnsDiscovery()
+    }
+
+    suspend fun pairAndConnectAdb(
+        host: String,
+        pairingPort: String,
+        pairingCode: String,
+        connectPort: String = ""
+    ): Result<String> {
+        val result = directAdb.pairAndConnect(host, pairingPort, pairingCode, connectPort)
+        refreshPrivilegeState()
+        return result
+    }
+
+    suspend fun connectAdbDirect(host: String, port: String): Result<String> {
+        val result = directAdb.connectDirect(host, port)
+        refreshPrivilegeState()
+        return result
+    }
+
+    suspend fun autoConnectAdb(): Result<String> {
+        val result = directAdb.autoConnect()
+        refreshPrivilegeState()
+        return result
+    }
+
+    suspend fun disconnectAdb() {
+        directAdb.disconnectAdb()
+        refreshPrivilegeState()
     }
 
     suspend fun probeRoot() {
@@ -206,17 +281,45 @@ class CommandExecutor(private val context: Context) {
     }
 
     suspend fun exec(command: String, logTag: String? = null): ShellResult = withContext(Dispatchers.IO) {
-        val backend = _privilegeState.value.activeBackend
-        val result = when (backend) {
-            ExecutionBackend.SHIZUKU -> execViaShizuku(command) ?: runProcess(listOf("sh", "-c", command))
-            ExecutionBackend.ROOT -> runProcess(listOf("su", "-c", command))
-            ExecutionBackend.LOCAL -> runProcess(listOf("sh", "-c", command))
+        val priv = _privilegeState.value
+        val backend = priv.activeBackend
+        val result = when (priv.preferredMode) {
+            ExecutionMode.ADB -> {
+                if (!priv.adbConnected) {
+                    ShellResult(-1, "", "Direct ADB mode selected, but Wireless/TCP ADB is not connected.")
+                } else {
+                    directAdb.execShell(command)
+                }
+            }
+            ExecutionMode.SHIZUKU -> {
+                if (!priv.shizukuServiceBound) {
+                    ShellResult(-1, "", "Shizuku mode selected, but Shizuku shell service is not bound.")
+                } else {
+                    execViaShizuku(command) ?: ShellResult(-1, "", "Shizuku binder service returned null (disconnected).")
+                }
+            }
+            ExecutionMode.ROOT -> {
+                if (!priv.rootAvailable) {
+                    ShellResult(-1, "", "Root mode selected, but 'su' root access is not available on this device.")
+                } else {
+                    runProcess(listOf("su", "-c", command))
+                }
+            }
+            ExecutionMode.LOCAL_FALLBACK -> runProcess(listOf("sh", "-c", command))
+            ExecutionMode.AUTO -> when (backend) {
+                ExecutionBackend.ADB -> directAdb.execShell(command)
+                ExecutionBackend.SHIZUKU -> execViaShizuku(command)
+                    ?: ShellResult(-1, "", "Shizuku service unbound during execution.")
+                ExecutionBackend.ROOT -> runProcess(listOf("su", "-c", command))
+                ExecutionBackend.LOCAL -> runProcess(listOf("sh", "-c", command))
+            }
         }
         if (logTag != null) {
-            val level = if (result.isSuccess) LogLevel.INFO else LogLevel.WARN
-            val snippet = result.combinedOutput.lines().firstOrNull().orEmpty().take(120)
+            val level = if (result.isSuccess) LogLevel.INFO else LogLevel.ERROR
+            val snippet = result.combinedOutput.lines().firstOrNull().orEmpty().take(180)
+            val statusPart = if (result.isSuccess) "" else " [exit=${result.exitCode}]"
             val suffix = if (snippet.isNotEmpty()) " -> $snippet" else ""
-            log(logTag, level, "[${backend.name}] $command$suffix")
+            log(logTag, level, "[${backend.name}]$statusPart $command$suffix")
         }
         result
     }

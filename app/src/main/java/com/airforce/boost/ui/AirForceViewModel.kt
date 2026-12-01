@@ -13,7 +13,9 @@ class AirForceViewModel(
 ) : ViewModel() {
 
     val privilegeState = repository.executor.privilegeState
+    val adbState = repository.executor.adbState
     val logs = repository.executor.logs
+    val operationStatus = repository.operationStatus
     val config = repository.config
     val boostActive = repository.boostActive
     val radioOffActive = repository.radioOffActive
@@ -41,6 +43,59 @@ class AirForceViewModel(
 
     fun requestShizukuPermission() {
         repository.executor.requestShizukuPermission()
+    }
+
+    fun startAdbMdns() {
+        repository.executor.startAdbMdns()
+    }
+
+    fun stopAdbMdns() {
+        repository.executor.stopAdbMdns()
+    }
+
+    fun pairAndConnectAdb(
+        host: String,
+        pairingPort: String,
+        pairingCode: String,
+        connectPort: String = ""
+    ) {
+        viewModelScope.launch {
+            val res = repository.executor.pairAndConnectAdb(host, pairingPort, pairingCode, connectPort)
+            if (res.isSuccess) {
+                repository.refreshTelemetrySnapshot()
+                repository.refreshRadioStatus()
+            }
+        }
+    }
+
+    fun connectAdbDirect(host: String, port: String) {
+        viewModelScope.launch {
+            val res = repository.executor.connectAdbDirect(host, port)
+            if (res.isSuccess) {
+                repository.refreshTelemetrySnapshot()
+                repository.refreshRadioStatus()
+            }
+        }
+    }
+
+    fun autoConnectAdb() {
+        viewModelScope.launch {
+            val res = repository.executor.autoConnectAdb()
+            if (res.isSuccess) {
+                repository.refreshTelemetrySnapshot()
+                repository.refreshRadioStatus()
+            }
+        }
+    }
+
+    fun disconnectAdb() {
+        viewModelScope.launch {
+            repository.executor.disconnectAdb()
+        }
+    }
+
+    fun dismissOperationStatus() {
+        repository.dismissOperationStatus()
     }
 
     fun setExecutionMode(mode: ExecutionMode) {

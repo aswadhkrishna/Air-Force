@@ -2,3 +2,6 @@
 -keep class com.airforce.boost.IShellService$* { *; }
 -keep class com.airforce.boost.shell.ShellUserService { *; }
 -keepclassmembers class com.airforce.boost.shell.ShellUserService { *; }
+-keep class io.github.muntashirakon.adb.** { *; }
+-keep class org.conscrypt.** { *; }
+-dontwarn org.bouncycastle.**

@@ -29,6 +29,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -36,8 +39,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.airforce.boost.ui.AirForceViewModel
+import com.airforce.boost.ui.components.AdbConnectDialog
 import com.airforce.boost.ui.components.MetricTile
 import com.airforce.boost.ui.components.ModuleToggleRow
+import com.airforce.boost.ui.components.OperationStatusBanner
 import com.airforce.boost.ui.components.PrivilegeBanner
 import com.airforce.boost.ui.components.SectionHeader
 import com.airforce.boost.ui.components.StatusPill
@@ -47,10 +52,26 @@ import com.airforce.boost.ui.theme.AirForceColors
 @Composable
 fun CommandScreen(viewModel: AirForceViewModel) {
     val privilege by viewModel.privilegeState.collectAsStateWithLifecycle()
+    val adbState by viewModel.adbState.collectAsStateWithLifecycle()
+    val operationStatus by viewModel.operationStatus.collectAsStateWithLifecycle()
     val config by viewModel.config.collectAsStateWithLifecycle()
     val boostActive by viewModel.boostActive.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    var showAdbDialog by rememberSaveable { mutableStateOf(false) }
+
+    if (showAdbDialog) {
+        AdbConnectDialog(
+            adbState = adbState,
+            onDismiss = { showAdbDialog = false },
+            onStartMdns = viewModel::startAdbMdns,
+            onStopMdns = viewModel::stopAdbMdns,
+            onPairAndConnect = viewModel::pairAndConnectAdb,
+            onConnectDirect = viewModel::connectAdbDirect,
+            onAutoConnect = viewModel::autoConnectAdb,
+            onDisconnect = viewModel::disconnectAdb
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -94,9 +115,20 @@ fun CommandScreen(viewModel: AirForceViewModel) {
         item {
             PrivilegeBanner(
                 privilegeState = privilege,
+                onOpenAdbConnect = { showAdbDialog = true },
                 onRequestShizuku = viewModel::requestShizukuPermission,
                 onRefresh = viewModel::refreshPrivileges
             )
+        }
+
+        if (operationStatus != null) {
+            val status = operationStatus!!
+            item {
+                OperationStatusBanner(
+                    status = status,
+                    onDismiss = viewModel::dismissOperationStatus
+                )
+            }
         }
 
         item {

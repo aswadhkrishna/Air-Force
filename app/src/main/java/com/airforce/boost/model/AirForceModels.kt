@@ -1,19 +1,39 @@
 package com.airforce.boost.model
 
 enum class ExecutionMode(val label: String, val subtitle: String) {
-    AUTO("Auto", "Shizuku -> Root -> Local"),
-    SHIZUKU("Shizuku", "ADB-level (UID 2000, non-root)"),
+    AUTO("Auto", "ADB -> Shizuku -> Root -> Local"),
+    ADB("Direct ADB", "Built-in Wireless/TCP ADB (UID 2000)"),
+    SHIZUKU("Shizuku", "Shizuku service (UID 2000, non-root)"),
     ROOT("Root (su)", "Full kernel sysctl (UID 0)"),
     LOCAL_FALLBACK("Local", "Standard app shell (limited)")
 }
 
 enum class ExecutionBackend(val label: String) {
+    ADB("Direct ADB (UID 2000)"),
     SHIZUKU("Shizuku (UID 2000)"),
     ROOT("Root (UID 0)"),
     LOCAL("Local Shell (Unprivileged)")
 }
 
+data class AdbConnectionState(
+    val isConnected: Boolean = false,
+    val isConnecting: Boolean = false,
+    val isPairing: Boolean = false,
+    val isScanningMdns: Boolean = false,
+    val connectedHost: String = "",
+    val connectedPort: Int = -1,
+    val shellUid: Int = -1,
+    val discoveredHost: String = "",
+    val discoveredPairingPort: Int? = null,
+    val discoveredConnectPort: Int? = null,
+    val statusMessage: String = "ADB not connected",
+    val lastError: String? = null
+)
+
 data class PrivilegeState(
+    val adbConnected: Boolean = false,
+    val adbUid: Int = -1,
+    val adbEndpoint: String = "",
     val shizukuInstalled: Boolean = false,
     val shizukuRunning: Boolean = false,
     val shizukuPermissionGranted: Boolean = false,
@@ -24,10 +44,12 @@ data class PrivilegeState(
 ) {
     val activeBackend: ExecutionBackend
         get() = when (preferredMode) {
+            ExecutionMode.ADB -> if (adbConnected) ExecutionBackend.ADB else ExecutionBackend.LOCAL
             ExecutionMode.SHIZUKU -> if (shizukuServiceBound) ExecutionBackend.SHIZUKU else ExecutionBackend.LOCAL
             ExecutionMode.ROOT -> if (rootAvailable) ExecutionBackend.ROOT else ExecutionBackend.LOCAL
             ExecutionMode.LOCAL_FALLBACK -> ExecutionBackend.LOCAL
             ExecutionMode.AUTO -> when {
+                adbConnected -> ExecutionBackend.ADB
                 shizukuServiceBound -> ExecutionBackend.SHIZUKU
                 rootAvailable -> ExecutionBackend.ROOT
                 else -> ExecutionBackend.LOCAL
@@ -37,6 +59,14 @@ data class PrivilegeState(
     val isPrivileged: Boolean
         get() = activeBackend != ExecutionBackend.LOCAL
 }
+
+data class OperationStatus(
+    val isError: Boolean,
+    val isPartial: Boolean = false,
+    val title: String,
+    val details: String,
+    val timestamp: String
+)
 
 data class GameTarget(
     val label: String,
@@ -81,7 +111,8 @@ data class RadioStatus(
     val locationOn: Boolean = false,
     val btDeviceName: String? = null,
     val btConnected: Boolean = false,
-    val lastUpdatedMs: Long = 0L
+    val lastUpdatedMs: Long = 0L,
+    val probeErrors: List<String> = emptyList()
 )
 
 data class CpuHogProcess(
@@ -113,7 +144,8 @@ data class TelemetrySnapshot(
     val audioOutput: String = "Phone Speaker",
     val gameMode: String = "unknown",
     val topCpuHogs: List<CpuHogProcess> = emptyList(),
-    val activeWakelocks: List<String> = emptyList()
+    val activeWakelocks: List<String> = emptyList(),
+    val probeErrors: List<String> = emptyList()
 )
 
 enum class FindingSeverity { CRITICAL, WARNING, INFO }

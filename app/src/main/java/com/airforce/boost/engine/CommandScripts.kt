@@ -51,7 +51,7 @@ object CommandScripts {
             val hz = String.format(Locale.US, "%.1f", config.refreshRateHz)
             steps += CommandStep(
                 "Lock screen refresh rate to ${config.refreshRateHz.toInt()}Hz",
-                "settings put system peak_refresh_rate $hz; settings put system min_refresh_rate $hz"
+                "settings put system peak_refresh_rate $hz && settings put system min_refresh_rate $hz"
             )
         }
 
@@ -59,21 +59,21 @@ object CommandScripts {
             val scale = String.format(Locale.US, "%.2f", config.downscaleFactor)
             steps += CommandStep(
                 "Apply ${scale}x downscale & ${config.targetFps} FPS game mode",
-                "cmd game set --downscale $scale --fps ${config.targetFps} $pkg >/dev/null 2>&1 || true; cmd game mode custom $pkg"
+                "cmd game set --downscale $scale --fps ${config.targetFps} $pkg && cmd game mode custom $pkg"
             )
         }
 
         if (config.zeroLatencyTouch) {
             steps += CommandStep(
                 "Zero latency touch & 0.0x animations",
-                "settings put global window_animation_scale 0.0; settings put global transition_animation_scale 0.0; settings put global animator_duration_scale 0.0; settings put secure tap_duration_threshold 0; settings put secure touch_blocking_period 0"
+                "settings put global window_animation_scale 0.0 && settings put global transition_animation_scale 0.0 && settings put global animator_duration_scale 0.0 && settings put secure tap_duration_threshold 0 && settings put secure touch_blocking_period 0"
             )
         }
 
         if (config.networkDnsFix) {
             steps += CommandStep(
                 "Disable WiFi background scan & set 1.1.1.1 Private DNS",
-                "settings put global wifi_scan_always_enabled 0; settings put global wifi_power_save 0; settings put global private_dns_mode hostname; settings put global private_dns_specifier one.one.one.one"
+                "settings put global wifi_scan_always_enabled 0 && settings put global wifi_power_save 0 && settings put global private_dns_mode hostname && settings put global private_dns_specifier one.one.one.one"
             )
         }
 
@@ -87,36 +87,35 @@ object CommandScripts {
         if (config.btAudioOptimize) {
             steps += CommandStep(
                 "Optimize Bluetooth & low-latency audio stack",
-                "settings put global ble_scan_always_enabled 0; settings put global bluetooth_disable_absolute_volume 0; settings put secure vivo_spatializer_mode 0; settings put system audio_preference_state false; settings put global is_a2dp_hd_codec_list_enable_for_bt 1"
+                "settings put global ble_scan_always_enabled 0 && settings put global bluetooth_disable_absolute_volume 0 && settings put secure vivo_spatializer_mode 0 && settings put system audio_preference_state false && settings put global is_a2dp_hd_codec_list_enable_for_bt 1"
             )
         }
 
         if (config.dozeWhitelist) {
             steps += CommandStep(
                 "Bypass Doze & lock $pkg to active standby",
-                "dumpsys deviceidle whitelist +$pkg >/dev/null 2>&1; am set-standby-bucket $pkg active >/dev/null 2>&1"
+                "dumpsys deviceidle whitelist +$pkg && am set-standby-bucket $pkg active"
             )
         }
 
         if (config.surfaceFlingerTweaks) {
             steps += CommandStep(
                 "Optimize SurfaceFlinger & graphics composer",
-                "setprop debug.sf.latch_unsignaled 0 2>/dev/null || true; setprop debug.sf.hw 1 2>/dev/null || true; setprop debug.enabletr 1 2>/dev/null || true"
+                "setprop debug.sf.latch_unsignaled 0 && setprop debug.sf.hw 1 && setprop debug.enabletr 1"
             )
         }
 
         if (config.freezeCpuHogs) {
-            val killCmds = CPU_HOG_PACKAGES_ON.joinToString("; ") { "am kill $it 2>/dev/null || true" }
+            val killCmds = CPU_HOG_PACKAGES_ON.joinToString("; ") { "am kill $it" }
             steps += CommandStep(
                 "Freeze CPU hogs (Sync, GMS, Assistant & social apps)",
-                "content call --uri content://com.android.sync/settings --method set_sync_automatically --extra value:b:0 2>/dev/null || true; " +
-                    "settings put global auto_time 0 2>/dev/null || true; " +
-                    "am kill com.google.android.gms 2>/dev/null || true; " +
-                    "am kill com.google.android.gms.unstable 2>/dev/null || true; " +
-                    "am kill com.google.android.gms.persistent 2>/dev/null || true; " +
-                    "am kill com.google.android.googlequicksearchbox 2>/dev/null || true; " +
-                    "am force-stop com.google.android.googlequicksearchbox 2>/dev/null || true; " +
-                    "settings put secure assistant com.google.android.googlequicksearchbox/. 2>/dev/null || true; " +
+                "content call --uri content://com.android.sync/settings --method set_sync_automatically --extra value:b:0; " +
+                    "settings put global auto_time 0 && " +
+                    "am kill com.google.android.gms; " +
+                    "am kill com.google.android.gms.unstable; " +
+                    "am kill com.google.android.gms.persistent; " +
+                    "am force-stop com.google.android.googlequicksearchbox; " +
+                    "settings put secure assistant com.google.android.googlequicksearchbox/.; " +
                     killCmds
             )
         }
@@ -124,21 +123,21 @@ object CommandScripts {
         if (config.audioHalFix) {
             steps += CommandStep(
                 "Fix Audio HAL CPU overload (robotic sound fix)",
-                "settings put system mute_streams_affected 0 2>/dev/null || true; " +
-                    "settings put system sound_effects_enabled 0 2>/dev/null || true; " +
-                    "settings put system dtmf_tone 0 2>/dev/null || true; " +
-                    "settings put system lockscreen_sounds_enabled 0 2>/dev/null || true; " +
-                    "settings put system haptic_feedback_enabled 0 2>/dev/null || true; " +
-                    "settings put system vibrate_on_touch 0 2>/dev/null || true"
+                "settings put system mute_streams_affected 0 && " +
+                    "settings put system sound_effects_enabled 0 && " +
+                    "settings put system dtmf_tone 0 && " +
+                    "settings put system lockscreen_sounds_enabled 0 && " +
+                    "settings put system haptic_feedback_enabled 0 && " +
+                    "settings put system vibrate_on_touch 0"
             )
         }
 
         if (config.ramCleanup) {
-            val baseRamCmd = "settings put global cached_apps_freezer enabled 2>/dev/null || true; " +
-                "settings put global restricted_networking_mode 0 2>/dev/null || true; " +
-                "pm trim-caches 512M >/dev/null 2>&1 || true"
+            val baseRamCmd = "settings put global cached_apps_freezer enabled && " +
+                "settings put global restricted_networking_mode 0 && " +
+                "pm trim-caches 512M"
             val fullRamCmd = if (isRoot) {
-                "$baseRamCmd; sync; echo 3 > /proc/sys/vm/drop_caches; echo 8192 > /proc/sys/vm/min_free_kbytes; echo 20 > /proc/sys/vm/swappiness"
+                "$baseRamCmd && sync && echo 3 > /proc/sys/vm/drop_caches && echo 8192 > /proc/sys/vm/min_free_kbytes && echo 20 > /proc/sys/vm/swappiness"
             } else {
                 baseRamCmd
             }
@@ -153,30 +152,29 @@ object CommandScripts {
 
     fun buildBoostOffSteps(config: BoostConfig, isRoot: Boolean): List<CommandStep> {
         val pkg = sanitizeIdentifier(config.targetPackage, "com.krafton.bgmilite")
-        val killCmds = CPU_HOG_PACKAGES_OFF.joinToString("; ") { "am kill $it 2>/dev/null || true" }
+        val killCmds = CPU_HOG_PACKAGES_OFF.joinToString("; ") { "am kill $it" }
         val steps = mutableListOf(
             CommandStep(
                 "Restore account auto-sync & trim heavy tasks",
-                "$killCmds; content call --uri content://com.android.sync/settings --method set_sync_automatically --extra value:b:1 2>/dev/null || true; settings put global auto_time 1 2>/dev/null || true"
+                "$killCmds; content call --uri content://com.android.sync/settings --method set_sync_automatically --extra value:b:1; settings put global auto_time 1"
             )
         )
 
         if (isRoot) {
             steps += CommandStep(
                 "Restore default kernel VM swappiness",
-                "echo 60 > /proc/sys/vm/swappiness; echo 4096 > /proc/sys/vm/min_free_kbytes"
+                "echo 60 > /proc/sys/vm/swappiness && echo 4096 > /proc/sys/vm/min_free_kbytes"
             )
         }
 
         steps += CommandStep(
             "Restore Assistant, system sounds & haptics",
-            "settings put secure assistant com.google.android.googlequicksearchbox/com.google.android.voiceinteract.GsaVoiceInteractionService 2>/dev/null || true; " +
-                "settings put system sound_effects_enabled 1 2>/dev/null || true; " +
-                "settings put system dtmf_tone 1 2>/dev/null || true; " +
-                "settings put system lockscreen_sounds_enabled 1 2>/dev/null || true; " +
-                "settings put system haptic_feedback_enabled 1 2>/dev/null || true; " +
-                "settings put system vibrate_on_touch 1 2>/dev/null || true; " +
-                "setprop debug.sf.latch_unsignaled 0 2>/dev/null || true"
+            "settings put secure assistant com.google.android.googlequicksearchbox/com.google.android.voiceinteract.GsaVoiceInteractionService; " +
+                "settings put system sound_effects_enabled 1 && " +
+                "settings put system dtmf_tone 1 && " +
+                "settings put system lockscreen_sounds_enabled 1 && " +
+                "settings put system haptic_feedback_enabled 1 && " +
+                "settings put system vibrate_on_touch 1"
         )
 
         if (config.coolDownBatterySaver) {
@@ -188,20 +186,20 @@ object CommandScripts {
 
         steps += CommandStep(
             "Restore 90Hz display & standard game mode",
-            "settings put system peak_refresh_rate 90.0; settings put system min_refresh_rate 60.0; cmd game mode standard $pkg"
+            "settings put system peak_refresh_rate 90.0 && settings put system min_refresh_rate 60.0 && cmd game mode standard $pkg"
         )
 
         steps += CommandStep(
             "Restore 1.0x animations, WiFi scan & opportunistic DNS",
-            "settings put global window_animation_scale 1.0; settings put global transition_animation_scale 1.0; settings put global animator_duration_scale 1.0; " +
-                "settings put global wifi_scan_always_enabled 1; settings put global wifi_power_save 120; settings put global private_dns_mode opportunistic"
+            "settings put global window_animation_scale 1.0 && settings put global transition_animation_scale 1.0 && settings put global animator_duration_scale 1.0 && " +
+                "settings put global wifi_scan_always_enabled 1 && settings put global wifi_power_save 120 && settings put global private_dns_mode opportunistic"
         )
 
         steps += CommandStep(
             "Restore notification banners, BLE scan & Doze whitelist",
-            "settings put global heads_up_notifications_enabled 1; settings put global ble_scan_always_enabled 1; settings put global bluetooth_disable_absolute_volume 0; " +
-                "settings put secure vivo_spatializer_mode 1; settings put system audio_preference_state true; settings put global is_a2dp_hd_codec_list_enable_for_bt 1; " +
-                "dumpsys deviceidle whitelist -$pkg >/dev/null 2>&1 || true"
+            "settings put global heads_up_notifications_enabled 1 && settings put global ble_scan_always_enabled 1 && settings put global bluetooth_disable_absolute_volume 0 && " +
+                "settings put secure vivo_spatializer_mode 1 && settings put system audio_preference_state true && settings put global is_a2dp_hd_codec_list_enable_for_bt 1 && " +
+                "dumpsys deviceidle whitelist -$pkg"
         )
 
         return steps
@@ -211,40 +209,40 @@ object CommandScripts {
         val btStep = if (!btConnected) {
             CommandStep(
                 "Bluetooth OFF (no active headset detected)",
-                "settings put global bluetooth_on 0 2>/dev/null || true; svc bluetooth disable 2>/dev/null || true"
+                "svc bluetooth disable && settings put global bluetooth_on 0"
             )
         } else {
             CommandStep(
                 "Keep Bluetooth ON & disable BLE background scan",
-                "settings put global ble_scan_always_enabled 0 2>/dev/null || true; settings put global bluetooth_disable_absolute_volume 0 2>/dev/null || true"
+                "settings put global ble_scan_always_enabled 0 && settings put global bluetooth_disable_absolute_volume 0"
             )
         }
 
         return listOf(
             CommandStep(
                 "Keep Mobile Data ON explicitly",
-                "svc data enable 2>/dev/null || true; settings put global mobile_data 1 2>/dev/null || true"
+                "svc data enable && settings put global mobile_data 1"
             ),
             CommandStep(
                 "Turn WiFi OFF (eliminate 2.4/5GHz radio interference)",
-                "svc wifi disable 2>/dev/null || true; settings put global wifi_on 0 2>/dev/null || true; settings put global wifi_scan_always_enabled 0 2>/dev/null || true"
+                "svc wifi disable && settings put global wifi_on 0 && settings put global wifi_scan_always_enabled 0"
             ),
             btStep,
             CommandStep(
                 "Turn NFC OFF",
-                "svc nfc disable 2>/dev/null || true"
+                "svc nfc disable"
             ),
             CommandStep(
                 "Disable GPS/Location background scanning",
-                "settings put secure location_mode 0 2>/dev/null || true; settings put global location_global_kill_switch 1 2>/dev/null || true"
+                "settings put secure location_mode 0 && settings put global location_global_kill_switch 1"
             ),
             CommandStep(
                 "Lock mobile radio tower & disable P2P wakeup scan",
-                "settings put global preferred_network_mode 0 2>/dev/null || true; " +
-                    "settings put global cds_mode 0 2>/dev/null || true; " +
-                    "settings put global always_on_vpn_lockdown 0 2>/dev/null || true; " +
-                    "settings put global wifi_p2p_pending_factory_reset 0 2>/dev/null || true; " +
-                    "settings put global wifi_wakeup_enabled 0 2>/dev/null || true"
+                "settings put global preferred_network_mode 0 && " +
+                    "settings put global cds_mode 0 && " +
+                    "settings put global always_on_vpn_lockdown 0 && " +
+                    "settings put global wifi_p2p_pending_factory_reset 0 && " +
+                    "settings put global wifi_wakeup_enabled 0"
             )
         )
     }
@@ -252,19 +250,19 @@ object CommandScripts {
     fun buildRadioOffOffSteps(): List<CommandStep> = listOf(
         CommandStep(
             "Restore WiFi & background scan",
-            "svc wifi enable 2>/dev/null || true; settings put global wifi_on 1 2>/dev/null || true; settings put global wifi_scan_always_enabled 1 2>/dev/null || true"
+            "svc wifi enable && settings put global wifi_on 1 && settings put global wifi_scan_always_enabled 1"
         ),
         CommandStep(
             "Restore Bluetooth & BLE scan",
-            "svc bluetooth enable 2>/dev/null || true; settings put global bluetooth_on 1 2>/dev/null || true; settings put global ble_scan_always_enabled 1 2>/dev/null || true"
+            "svc bluetooth enable && settings put global bluetooth_on 1 && settings put global ble_scan_always_enabled 1"
         ),
         CommandStep(
             "Restore NFC & GPS high-accuracy mode",
-            "svc nfc enable 2>/dev/null || true; settings put secure location_mode 3 2>/dev/null || true; settings put global location_global_kill_switch 0 2>/dev/null || true"
+            "svc nfc enable && settings put secure location_mode 3 && settings put global location_global_kill_switch 0"
         ),
         CommandStep(
             "Restore automatic mobile network mode & WiFi wakeup",
-            "settings put global preferred_network_mode 9 2>/dev/null || true; settings put global wifi_wakeup_enabled 1 2>/dev/null || true"
+            "settings put global preferred_network_mode 9 && settings put global wifi_wakeup_enabled 1"
         )
     )
 

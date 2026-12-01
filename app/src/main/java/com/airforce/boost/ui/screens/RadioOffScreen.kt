@@ -33,6 +33,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.airforce.boost.ui.AirForceViewModel
 import com.airforce.boost.ui.components.MetricTile
+import com.airforce.boost.ui.components.OperationStatusBanner
+import com.airforce.boost.ui.components.ProbeErrorsCard
 import com.airforce.boost.ui.components.SectionHeader
 import com.airforce.boost.ui.components.StatusPill
 import com.airforce.boost.ui.components.TacticalCard
@@ -42,6 +44,7 @@ import com.airforce.boost.ui.theme.AirForceColors
 fun RadioOffScreen(viewModel: AirForceViewModel) {
     val radioOffActive by viewModel.radioOffActive.collectAsStateWithLifecycle()
     val radioStatus by viewModel.radioStatus.collectAsStateWithLifecycle()
+    val operationStatus by viewModel.operationStatus.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
     LazyColumn(
@@ -175,6 +178,25 @@ fun RadioOffScreen(viewModel: AirForceViewModel) {
                     value = if (radioStatus.locationOn) "ON" else "OFF",
                     accent = if (!radioStatus.locationOn) AirForceColors.AfterburnerCyan else AirForceColors.AmberAlert,
                     modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        if (operationStatus != null) {
+            val status = operationStatus!!
+            item {
+                OperationStatusBanner(
+                    status = status,
+                    onDismiss = viewModel::dismissOperationStatus
+                )
+            }
+        }
+
+        if (radioStatus.probeErrors.isNotEmpty()) {
+            item {
+                ProbeErrorsCard(
+                    title = "Radio Probe Errors",
+                    errors = radioStatus.probeErrors
                 )
             }
         }
