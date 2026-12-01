@@ -23,3 +23,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Air-Force"
 include(":app")
+include(":libadb")

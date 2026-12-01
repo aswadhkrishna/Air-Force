@@ -325,7 +325,7 @@ fun CommandScreen(viewModel: AirForceViewModel) {
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
                 ModuleToggleRow(
                     title = "Auto RadioOff on Boost",
-                    subtitle = "Kills WiFi/NFC/GPS interference while keeping mobile data ON",
+                    subtitle = "Kills NFC/GPS/BLE scan interference (keeps WiFi ON for Wireless ADB & Mobile Data ON)",
                     checked = config.autoRadioOffOnBoost,
                     onCheckedChange = { checked ->
                         viewModel.updateConfig { it.copy(autoRadioOffOnBoost = checked) }

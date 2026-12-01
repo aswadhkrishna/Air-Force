@@ -63,6 +63,15 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    testOptions {
+        unitTests.all {
+            it.testLogging {
+                events("passed", "skipped", "failed")
+                exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+            }
+        }
+    }
 }
 
 kotlin {
@@ -86,7 +95,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
-    implementation(libs.libadb.android)
+    implementation(project(":libadb"))
     implementation(libs.conscrypt.android)
     implementation(libs.bouncycastle.bcpkix)
 

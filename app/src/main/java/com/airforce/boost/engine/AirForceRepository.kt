@@ -195,7 +195,8 @@ class AirForceRepository(
 
             var radioFailures: List<String> = emptyList()
             if (cfg.autoRadioOffOnBoost) {
-                val (_, rFails) = activateRadioOffInternal()
+                // Never turn WiFi OFF during Boost so Wireless ADB stays connected
+                val (_, rFails) = activateRadioOffInternal(preserveWifi = true)
                 radioFailures = rFails
             }
 
@@ -255,7 +256,7 @@ class AirForceRepository(
 
             var radioFailures: List<String> = emptyList()
             if (cfg.autoRadioOffOnBoost || _radioOffActive.value) {
-                val (_, rFails) = restoreRadioOffInternal()
+                val (_, rFails) = restoreRadioOffInternal(restoreWifi = _radioOffActive.value && !cfg.autoRadioOffOnBoost)
                 radioFailures = rFails
             }
 
@@ -332,14 +333,15 @@ class AirForceRepository(
         }
     }
 
-    private suspend fun activateRadioOffInternal(): Pair<Int, List<String>> {
+    private suspend fun activateRadioOffInternal(preserveWifi: Boolean = false): Pair<Int, List<String>> {
         executor.log("RADIO-OFF", LogLevel.INFO, "Activating RadioOff Clean Signal Mode...")
         val currentRadio = refreshRadioStatus()
-        val steps = CommandScripts.buildRadioOffOnSteps(currentRadio.btConnected)
+        val steps = CommandScripts.buildRadioOffOnSteps(currentRadio.btConnected, preserveWifi = preserveWifi)
         val (succeeded, failures) = executeStepsCollectErrors("RADIO-OFF", steps)
         _radioOffActive.value = succeeded > 0 && failures.size < steps.size
         if (failures.isEmpty()) {
-            executor.log("RADIO-OFF", LogLevel.SUCCESS, "RadioOff ACTIVATED — Mobile Data ON, Radio Noise Eliminated!")
+            val wifiMsg = if (preserveWifi) "WiFi kept ON for Wireless ADB" else "WiFi & Radio Noise Eliminated"
+            executor.log("RADIO-OFF", LogLevel.SUCCESS, "RadioOff ACTIVATED — Mobile Data ON, $wifiMsg!")
         } else {
             executor.log("RADIO-OFF", LogLevel.WARN, "RadioOff completed with ${failures.size} failure(s)")
         }
@@ -374,9 +376,9 @@ class AirForceRepository(
         }
     }
 
-    private suspend fun restoreRadioOffInternal(): Pair<Int, List<String>> {
+    private suspend fun restoreRadioOffInternal(restoreWifi: Boolean = true): Pair<Int, List<String>> {
         executor.log("RADIO-OFF", LogLevel.INFO, "Restoring Normal Radio Mode...")
-        val steps = CommandScripts.buildRadioOffOffSteps()
+        val steps = CommandScripts.buildRadioOffOffSteps(restoreWifi = restoreWifi)
         val (succeeded, failures) = executeStepsCollectErrors("RADIO-OFF", steps)
         if (succeeded > 0) {
             _radioOffActive.value = false

@@ -9,25 +9,38 @@ import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbAuthenticationFailedException
 import io.github.muntashirakon.adb.AdbPairingRequiredException
 import io.github.muntashirakon.adb.AdbStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.withTimeoutOrNull
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import java.io.ByteArrayInputStream
+import java.io.Closeable
+import java.io.EOFException
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.math.BigInteger
 import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
@@ -37,45 +50,105 @@ import java.security.cert.CertificateFactory
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Date
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
 
 /**
- * Built-in on-device Wireless ADB & TCP ADB engine powered by libadb-android + Conscrypt TLSv1.3.
+ * Built-in on-device Wireless ADB & TCP ADB engine powered by patched :libadb + Conscrypt TLSv1.3.
  * Persists an RSA 2048-bit keypair and X.509 cert in app-private filesDir so pairing survives restarts.
  */
-class DirectAdbManager(
-    private val context: Context,
+class DirectAdbManager internal constructor(
+    private val transport: AdbTransportBackend,
+    private val discoveryFactory: (AdbDiscoveryCallbacks) -> AdbDiscoveryHandle,
     private val logger: (tag: String, level: LogLevel, message: String) -> Unit
-) : AbsAdbConnectionManager() {
+) {
+    constructor(
+        context: Context,
+        logger: (tag: String, level: LogLevel, message: String) -> Unit
+    ) : this(
+        transport = LibAdbTransportBackend(context.applicationContext, logger),
+        discoveryFactory = { callbacks -> AndroidMdnsDiscoveryHandle(context.applicationContext, callbacks) },
+        logger = logger
+    )
+
+    internal interface AdbStreamHandle : Closeable {
+        val isClosed: Boolean
+        val isPendingClose: Boolean
+        fun openInputStream(): InputStream
+        fun openOutputStream(): OutputStream
+    }
+
+    internal interface AdbTransportBackend {
+        val isConnected: Boolean
+        val hostAddress: String
+        fun pair(host: String, port: Int, pairingCode: String): Boolean
+        fun connect(host: String, port: Int): Boolean
+        fun disconnect()
+        fun openStream(destination: String): AdbStreamHandle
+    }
+
+    internal interface AdbDiscoveryHandle {
+        fun start()
+        fun restart()
+        fun stop()
+    }
+
+    internal data class AdbDiscoveryCallbacks(
+        val onPairingDiscovered: (host: String, port: Int) -> Unit,
+        val onPairingLost: () -> Unit,
+        val onConnectDiscovered: (host: String, port: Int, isTls: Boolean) -> Unit,
+        val onConnectLost: () -> Unit,
+        val onNetworkChanged: () -> Unit,
+        val onError: (String) -> Unit
+    )
+
+    internal data class DiscoveredEndpoint(
+        val host: String,
+        val port: Int,
+        val isTls: Boolean
+    )
 
     private val _adbState = MutableStateFlow(AdbConnectionState())
     val adbState: StateFlow<AdbConnectionState> = _adbState.asStateFlow()
 
-    private val privateKey: PrivateKey
-    private val certificate: Certificate
-    private var mdnsDiscovery: AdbMdnsDiscovery? = null
+    private val discoveryLock = Any()
+    private var mdnsDiscovery: AdbDiscoveryHandle? = null
 
-    init {
-        setApi(Build.VERSION.SDK_INT)
-        setTimeout(12, TimeUnit.SECONDS)
-        setThrowOnUnauthorised(false)
-
-        val loadedOrCreated = loadOrCreateKeyPair()
-        privateKey = loadedOrCreated.first
-        certificate = loadedOrCreated.second
-    }
-
-    override fun getPrivateKey(): PrivateKey = privateKey
-
-    override fun getCertificate(): Certificate = certificate
-
-    override fun getDeviceName(): String = "AirForce@${Build.MODEL}"
+    @Volatile
+    private var pendingAutoConnectWaiter: CompletableDeferred<DiscoveredEndpoint>? = null
 
     fun startMdnsDiscovery() {
-        if (mdnsDiscovery != null) return
-        _adbState.update { it.copy(isScanningMdns = true, lastError = null) }
-        val discovery = AdbMdnsDiscovery(
-            context = context,
+        synchronized(discoveryLock) {
+            if (mdnsDiscovery != null) return
+            _adbState.update { it.copy(isScanningMdns = true, lastError = null) }
+            val handle = discoveryFactory(createDiscoveryCallbacks())
+            mdnsDiscovery = handle
+            handle.start()
+        }
+    }
+
+    fun restartMdnsDiscovery() {
+        val existing = synchronized(discoveryLock) { mdnsDiscovery }
+        clearDiscoveredEndpoints(keepScanningFlag = true)
+        if (existing != null) {
+            existing.restart()
+        } else {
+            startMdnsDiscovery()
+        }
+    }
+
+    fun stopMdnsDiscovery() {
+        val handle = synchronized(discoveryLock) {
+            val current = mdnsDiscovery
+            mdnsDiscovery = null
+            current
+        }
+        handle?.stop()
+        clearDiscoveredEndpoints(keepScanningFlag = false)
+    }
+
+    private fun createDiscoveryCallbacks(): AdbDiscoveryCallbacks {
+        return AdbDiscoveryCallbacks(
             onPairingDiscovered = { host, port ->
                 _adbState.update {
                     it.copy(
@@ -85,32 +158,56 @@ class DirectAdbManager(
                 }
                 logger("ADB-mDNS", LogLevel.INFO, "Detected Wireless Pairing service at $host:$port")
             },
-            onConnectDiscovered = { host, port ->
+            onPairingLost = {
+                _adbState.update { it.copy(discoveredPairingPort = null) }
+                logger("ADB-mDNS", LogLevel.INFO, "Wireless Pairing service closed/lost")
+            },
+            onConnectDiscovered = { host, port, isTls ->
+                val transportName = if (isTls) "TLS" else "TCP"
                 _adbState.update {
                     it.copy(
                         discoveredHost = host,
-                        discoveredConnectPort = port
+                        discoveredConnectPort = port,
+                        discoveredConnectTransport = transportName
                     )
                 }
-                logger("ADB-mDNS", LogLevel.INFO, "Detected ADB Connect service at $host:$port")
+                pendingAutoConnectWaiter?.complete(DiscoveredEndpoint(host, port, isTls))
+                logger("ADB-mDNS", LogLevel.INFO, "Detected ADB Connect ($transportName) service at $host:$port")
+            },
+            onConnectLost = {
+                _adbState.update {
+                    it.copy(
+                        discoveredConnectPort = null,
+                        discoveredConnectTransport = ""
+                    )
+                }
+                logger("ADB-mDNS", LogLevel.WARN, "ADB Connect mDNS service lost; waiting for Wireless Debugging")
+            },
+            onNetworkChanged = {
+                clearDiscoveredEndpoints(keepScanningFlag = _adbState.value.isScanningMdns)
+                logger("ADB-mDNS", LogLevel.INFO, "Wi-Fi / network changed; refreshing ADB mDNS discovery")
             },
             onError = { errMsg ->
                 _adbState.update { it.copy(lastError = errMsg) }
                 logger("ADB-mDNS", LogLevel.WARN, errMsg)
             }
         )
-        mdnsDiscovery = discovery
-        discovery.start()
     }
 
-    fun stopMdnsDiscovery() {
-        mdnsDiscovery?.stop()
-        mdnsDiscovery = null
-        _adbState.update { it.copy(isScanningMdns = false) }
+    private fun clearDiscoveredEndpoints(keepScanningFlag: Boolean) {
+        _adbState.update {
+            it.copy(
+                isScanningMdns = keepScanningFlag,
+                discoveredHost = "",
+                discoveredPairingPort = null,
+                discoveredConnectPort = null,
+                discoveredConnectTransport = ""
+            )
+        }
     }
 
     fun syncConnectionState() {
-        val connected = runCatching { isConnected }.getOrDefault(false)
+        val connected = runCatching { transport.isConnected }.getOrDefault(false)
         _adbState.update { current ->
             if (!connected && current.isConnected) {
                 current.copy(
@@ -142,7 +239,15 @@ class DirectAdbManager(
             return@withContext Result.failure(IllegalArgumentException(msg))
         }
         if (code.length != 6 || !code.all { it.isDigit() }) {
-            val msg = "Invalid pairing code '$pairingCodeInput'. Enter the exact 6-digit Wi-Fi pairing code."
+            val msg = "Invalid pairing code (must be the exact 6-digit Wi-Fi pairing code)."
+            failAdbState(msg)
+            return@withContext Result.failure(IllegalArgumentException(msg))
+        }
+
+        val currentConnectPort = _adbState.value.discoveredConnectPort
+        val currentPairingPort = _adbState.value.discoveredPairingPort
+        if (currentConnectPort != null && port == currentConnectPort && port != currentPairingPort) {
+            val msg = "Port $port is the ADB Connect port, not the Pairing port. Tap 'Pair device with pairing code' and enter the pairing dialog's port."
             failAdbState(msg)
             return@withContext Result.failure(IllegalArgumentException(msg))
         }
@@ -157,14 +262,23 @@ class DirectAdbManager(
         logger("ADB", LogLevel.INFO, "Pairing with $host:$port...")
 
         try {
-            val paired = pair(host, port, code)
+            val paired = transport.pair(host, port, code)
             if (!paired) {
                 val msg = "Pairing returned false for $host:$port. Verify the 6-digit code and that Wireless Debugging pairing dialog is still open."
                 failAdbState(msg)
                 return@withContext Result.failure(IllegalStateException(msg))
             }
-            logger("ADB", LogLevel.SUCCESS, "Wireless ADB paired with $host:$port")
+            _adbState.update {
+                it.copy(
+                    isPaired = true,
+                    pairedEndpoint = "$host:$port",
+                    statusMessage = "Pairing confirmed at $host:$port! Connecting to ADB...",
+                    lastError = null
+                )
+            }
+            logger("ADB", LogLevel.SUCCESS, "Wireless ADB pairing confirmed with $host:$port")
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             val msg = formatAdbException("Pairing failed at $host:$port", t)
             failAdbState(msg)
             return@withContext Result.failure(IllegalStateException(msg, t))
@@ -172,19 +286,46 @@ class DirectAdbManager(
             _adbState.update { it.copy(isPairing = false) }
         }
 
-        val explicitConnectPort = connectPortText.trim().toIntOrNull()
+        // Never treat the pairing port as the ADB connection port.
+        val explicitConnectPort = connectPortText.trim().toIntOrNull()?.takeIf { it in 1..65535 && it != port }
         if (explicitConnectPort != null) {
-            return@withContext connectDirect(host, explicitConnectPort.toString())
+            val explicitRes = connectDirect(host, explicitConnectPort.toString())
+            if (explicitRes.isSuccess) return@withContext explicitRes
+            val cause = unwrapException(explicitRes.exceptionOrNull())
+            if (cause !is ConnectException && cause !is SocketTimeoutException) {
+                return@withContext prefixPairingSuccessOnConnectFailure("$host:$port", explicitRes)
+            }
+            logger("ADB", LogLevel.WARN, "Entered connect port $explicitConnectPort was stale; refreshing mDNS discovery...")
         }
 
-        val discoveredPort = _adbState.value.discoveredConnectPort
-        if (discoveredPort != null && discoveredPort in 1..65535) {
+        val discoveredPort = _adbState.value.discoveredConnectPort?.takeIf { it in 1..65535 && it != port }
+        if (discoveredPort != null) {
             val discoveredHost = _adbState.value.discoveredHost.ifEmpty { host }
             val directRes = connectDirect(discoveredHost, discoveredPort.toString())
             if (directRes.isSuccess) return@withContext directRes
+            val cause = unwrapException(directRes.exceptionOrNull())
+            if (cause !is ConnectException && cause !is SocketTimeoutException) {
+                return@withContext prefixPairingSuccessOnConnectFailure("$host:$port", directRes)
+            }
         }
 
-        return@withContext autoConnect()
+        val autoRes = autoConnect()
+        return@withContext if (autoRes.isSuccess) {
+            autoRes
+        } else {
+            prefixPairingSuccessOnConnectFailure("$host:$port", autoRes)
+        }
+    }
+
+    private fun prefixPairingSuccessOnConnectFailure(
+        pairedAt: String,
+        connectResult: Result<String>
+    ): Result<String> {
+        val err = connectResult.exceptionOrNull()
+        val detail = err?.message ?: "Connection failed"
+        val combined = "Pairing succeeded at $pairedAt, but ADB connect failed: $detail"
+        failAdbState(combined)
+        return Result.failure(IllegalStateException(combined, err))
     }
 
     suspend fun connectDirect(hostInput: String, portText: String): Result<String> = withContext(Dispatchers.IO) {
@@ -193,6 +334,13 @@ class DirectAdbManager(
 
         if (port == null || port !in 1..65535) {
             val msg = "Invalid connect port '$portText'. Enter the Wireless Debugging port (or 5555 for TCP ADB)."
+            failAdbState(msg)
+            return@withContext Result.failure(IllegalArgumentException(msg))
+        }
+
+        val knownPairingPort = _adbState.value.discoveredPairingPort
+        if (knownPairingPort != null && port == knownPairingPort && port != _adbState.value.discoveredConnectPort) {
+            val msg = "Port $port is a Wireless Pairing port, not an ADB Connect port. Use the Connect port from Wireless Debugging or tap Auto-Connect."
             failAdbState(msg)
             return@withContext Result.failure(IllegalArgumentException(msg))
         }
@@ -207,17 +355,19 @@ class DirectAdbManager(
         logger("ADB", LogLevel.INFO, "Connecting to ADB daemon at $host:$port...")
 
         try {
-            if (isConnected) {
-                runCatching { disconnect() }
+            if (transport.isConnected) {
+                runCatching { transport.disconnect() }
             }
-            val ok = connect(host, port)
-            if (!ok || !isConnected) {
+            val ok = transport.connect(host, port)
+            if (!ok || !transport.isConnected) {
                 val msg = "ADB handshake failed at $host:$port (connect() returned false)."
                 failAdbState(msg)
                 return@withContext Result.failure(IllegalStateException(msg))
             }
             return@withContext verifyConnectedShell(host, port)
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            runCatching { transport.disconnect() }
             val msg = formatAdbException("Connect failed ($host:$port)", t)
             failAdbState(msg)
             return@withContext Result.failure(IllegalStateException(msg, t))
@@ -231,68 +381,98 @@ class DirectAdbManager(
             it.copy(
                 isConnecting = true,
                 lastError = null,
-                statusMessage = "Discovering Wireless/TCP ADB via mDNS..."
+                statusMessage = "Discovering active Wireless/TCP ADB via mDNS..."
             )
         }
         logger("ADB", LogLevel.INFO, "Auto-discovering ADB daemon (_adb-tls-connect / _adb._tcp)...")
 
         try {
-            if (isConnected) {
-                runCatching { disconnect() }
+            if (transport.isConnected) {
+                runCatching { transport.disconnect() }
             }
 
-            var tlsError: Throwable? = null
-            val tlsConnected = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                try {
-                    connectTls(context, 6000)
-                } catch (e: AdbPairingRequiredException) {
-                    val msg = "Pairing required: device does not trust Air-Force's ADB key yet. Open Wireless Debugging -> 'Pair device with pairing code' and pair first."
-                    failAdbState(msg)
-                    return@withContext Result.failure(IllegalStateException(msg, e))
-                } catch (t: Throwable) {
-                    tlsError = t
-                    false
-                }
-            } else {
-                false
-            }
-
-            if (tlsConnected && isConnected) {
-                val port = _adbState.value.discoveredConnectPort ?: 0
-                return@withContext verifyConnectedShell(hostAddress, port)
-            }
-
-            val tcpConnected = try {
-                connectTcp(context, 4000)
-            } catch (t: Throwable) {
-                val primary = tlsError ?: t
-                val msg = formatAdbException(
-                    "Auto-connect failed (TLS & TCP mDNS found no active ADB daemon; ensure Wireless Debugging is ON and Wi-Fi is connected, or enter IP:Port manually)",
-                    primary
-                )
+            // Always obtain a fresh validated connect endpoint (never use a stale cached port).
+            val firstEndpoint = discoverFreshConnectEndpoint(DISCOVERY_TIMEOUT_MS)
+            if (firstEndpoint == null) {
+                val msg = "mDNS discovery timed out after ${DISCOVERY_TIMEOUT_MS / 1000}s: no Wireless Debugging (_adb-tls-connect) or TCP ADB (_adb._tcp) endpoint found. Ensure Wireless Debugging is ON and Wi-Fi is connected."
                 failAdbState(msg)
-                return@withContext Result.failure(IllegalStateException(msg, primary))
+                return@withContext Result.failure(SocketTimeoutException(msg))
             }
 
-            if (tcpConnected && isConnected) {
-                val port = _adbState.value.discoveredConnectPort ?: 5555
-                return@withContext verifyConnectedShell(hostAddress, port)
+            val firstAttempt = connectAndVerifyEndpoint(firstEndpoint)
+            if (firstAttempt.isSuccess) {
+                return@withContext firstAttempt
             }
 
-            val msg = formatAdbException(
-                "No ADB daemon connected via auto-discovery",
-                tlsError ?: IllegalStateException("connectTls/connectTcp returned false")
-            )
+            val firstCause = unwrapException(firstAttempt.exceptionOrNull())
+            if (firstCause !is ConnectException) {
+                val msg = firstAttempt.exceptionOrNull()?.message
+                    ?: formatAdbException("Auto-connect failed (${firstEndpoint.host}:${firstEndpoint.port})", firstCause ?: IllegalStateException("unknown error"))
+                failAdbState(msg)
+                return@withContext Result.failure(IllegalStateException(msg, firstAttempt.exceptionOrNull()))
+            }
+
+            // Bounded single re-discovery retry if port rotated mid-connect (ECONNREFUSED).
+            logger("ADB", LogLevel.WARN, "Port ${firstEndpoint.port} refused connection; performing one fresh mDNS re-discovery...")
+            val refreshedEndpoint = discoverFreshConnectEndpoint(DISCOVERY_TIMEOUT_MS)
+            if (refreshedEndpoint == null) {
+                val msg = formatAdbException("Auto-connect failed after port rotation (${firstEndpoint.host}:${firstEndpoint.port})", firstCause)
+                failAdbState(msg)
+                return@withContext Result.failure(IllegalStateException(msg, firstCause))
+            }
+
+            val retryAttempt = connectAndVerifyEndpoint(refreshedEndpoint)
+            if (retryAttempt.isSuccess) {
+                return@withContext retryAttempt
+            }
+
+            val msg = retryAttempt.exceptionOrNull()?.message
+                ?: "Auto-connect failed at ${refreshedEndpoint.host}:${refreshedEndpoint.port}"
             failAdbState(msg)
-            return@withContext Result.failure(IllegalStateException(msg))
+            return@withContext Result.failure(IllegalStateException(msg, retryAttempt.exceptionOrNull()))
         } finally {
             _adbState.update { it.copy(isConnecting = false) }
         }
     }
 
+    private suspend fun discoverFreshConnectEndpoint(timeoutMs: Long): DiscoveredEndpoint? {
+        val waiter = CompletableDeferred<DiscoveredEndpoint>()
+        pendingAutoConnectWaiter = waiter
+        try {
+            restartMdnsDiscovery()
+            return withTimeoutOrNull(timeoutMs) {
+                waiter.await()
+            }
+        } finally {
+            if (pendingAutoConnectWaiter === waiter) {
+                pendingAutoConnectWaiter = null
+            }
+        }
+    }
+
+    private suspend fun connectAndVerifyEndpoint(endpoint: DiscoveredEndpoint): Result<String> {
+        return try {
+            _adbState.update {
+                it.copy(statusMessage = "Connecting to ${endpoint.host}:${endpoint.port} (${if (endpoint.isTls) "TLS" else "TCP"})...")
+            }
+            val ok = transport.connect(endpoint.host, endpoint.port)
+            if (!ok || !transport.isConnected) {
+                val msg = "ADB handshake failed at ${endpoint.host}:${endpoint.port} (connect() returned false)."
+                Result.failure(IllegalStateException(msg))
+            } else {
+                verifyConnectedShell(endpoint.host, endpoint.port)
+            }
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            runCatching { transport.disconnect() }
+            val msg = formatAdbException("Connect failed (${endpoint.host}:${endpoint.port})", t)
+            Result.failure(IllegalStateException(msg, t))
+        }
+    }
+
     suspend fun disconnectAdb() = withContext(Dispatchers.IO) {
         try {
-            disconnect()
+            transport.disconnect()
             _adbState.update {
                 it.copy(
                     isConnected = false,
@@ -314,7 +494,7 @@ class DirectAdbManager(
     private suspend fun verifyConnectedShell(host: String, port: Int): Result<String> {
         val probe = execShell("id -u", timeoutMs = 6000)
         if (!probe.isSuccess) {
-            runCatching { disconnect() }
+            runCatching { transport.disconnect() }
             val msg = "ADB socket connected to $host:$port, but shell verification ('id -u') failed: ${probe.combinedOutput.ifEmpty { "exit=${probe.exitCode}" }}"
             failAdbState(msg)
             return Result.failure(IllegalStateException(msg))
@@ -322,8 +502,14 @@ class DirectAdbManager(
 
         val uid = probe.stdout.trim().toIntOrNull()
         if (uid == null) {
-            runCatching { disconnect() }
+            runCatching { transport.disconnect() }
             val msg = "Unexpected 'id -u' output from ADB shell: '${probe.stdout}'"
+            failAdbState(msg)
+            return Result.failure(IllegalStateException(msg))
+        }
+        if (uid != EXPECTED_ADB_SHELL_UID) {
+            runCatching { transport.disconnect() }
+            val msg = "ADB shell UID verification failed: expected UID $EXPECTED_ADB_SHELL_UID, got UID $uid"
             failAdbState(msg)
             return Result.failure(IllegalStateException(msg))
         }
@@ -344,8 +530,9 @@ class DirectAdbManager(
         return Result.success(msg)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun execShell(command: String, timeoutMs: Long = 15_000L): ShellResult = withContext(Dispatchers.IO) {
-        if (!isConnected) {
+        if (!transport.isConnected) {
             syncConnectionState()
             return@withContext ShellResult(
                 exitCode = -1,
@@ -354,30 +541,67 @@ class DirectAdbManager(
             )
         }
 
-        val marker = "__AF_EXIT_${System.nanoTime()}__"
-        val escaped = command.replace("'", "'\"'\"'")
-        val wrapped = "shell:sh -c '$escaped' 2>&1; printf '\\n$marker:%d\\n' \$?"
+        var stream: AdbStreamHandle? = null
+        var usingV2 = true
+        val legacyMarker = "__AF_EXIT_${System.nanoTime()}__"
+        val timedOut = AtomicBoolean(false)
+        val callerCancelled = AtomicBoolean(false)
 
-        var stream: AdbStream? = null
         try {
-            stream = openStream(wrapped)
+            stream = try {
+                transport.openStream(AdbShellV2Protocol.shellV2Destination(command))
+            } catch (openErr: ConnectException) {
+                // Fallback for legacy pre-Android 7 daemons that reject shell,v2,raw:
+                usingV2 = false
+                transport.openStream(AdbShellV2Protocol.legacyShellDestination(command, legacyMarker))
+            }
+
             val activeStream = stream
-            val timedOut = AtomicBoolean(false)
-            val rawOutput = coroutineScope {
+            val result = coroutineScope {
+                val readerJob = async(Dispatchers.IO) {
+                    if (usingV2) {
+                        if (!activeStream.isClosed && !activeStream.isPendingClose) {
+                            AdbShellV2Protocol.tryCloseStdin(activeStream.openOutputStream())
+                        }
+                        AdbShellV2Protocol.readShellV2Result(activeStream.openInputStream())
+                    } else {
+                        val raw = activeStream.openInputStream().bufferedReader().use { it.readText() }
+                        AdbShellV2Protocol.parseLegacyShellOutput(raw, legacyMarker)
+                    }
+                }
                 val watchdog = launch {
                     delay(timeoutMs)
                     timedOut.set(true)
                     runCatching { activeStream.close() }
                 }
                 try {
-                    activeStream.openInputStream().bufferedReader().use { reader ->
-                        reader.readText()
+                    suspendCancellableCoroutine { cont ->
+                        cont.invokeOnCancellation {
+                            if (!timedOut.get()) {
+                                callerCancelled.set(true)
+                            }
+                            runCatching { activeStream.close() }
+                            readerJob.cancel()
+                        }
+                        readerJob.invokeOnCompletion { err ->
+                            if (cont.isActive) {
+                                if (err != null) {
+                                    cont.resumeWith(Result.failure(err))
+                                } else {
+                                    cont.resumeWith(Result.success(readerJob.getCompleted()))
+                                }
+                            }
+                        }
                     }
                 } finally {
                     watchdog.cancel()
+                    readerJob.cancel()
                 }
             }
 
+            if (callerCancelled.get() || !currentCoroutineContext().isActive) {
+                throw CancellationException("ADB shell command cancelled")
+            }
             if (timedOut.get()) {
                 return@withContext ShellResult(
                     exitCode = -1,
@@ -385,44 +609,37 @@ class DirectAdbManager(
                     stderr = "ADB command timed out after ${timeoutMs / 1000}s: $command"
                 )
             }
-
-            val normalized = rawOutput.replace("\r\n", "\n")
-            val lines = normalized.lines()
-            val markerPrefix = "$marker:"
-            val markerIdx = lines.indexOfLast { it.startsWith(markerPrefix) }
-            if (markerIdx == -1) {
+            return@withContext result
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (callerCancelled.get() || !currentCoroutineContext().isActive) {
+                throw CancellationException("ADB shell command cancelled", t)
+            }
+            if (timedOut.get()) {
                 return@withContext ShellResult(
                     exitCode = -1,
-                    stdout = normalized.trimEnd(),
-                    stderr = "ADB stream closed without exit code marker"
-                )
-            }
-
-            val exitCode = lines[markerIdx].removePrefix(markerPrefix).trim().toIntOrNull() ?: -1
-            val payload = lines.take(markerIdx).joinToString("\n").trimEnd()
-            if (exitCode == 0) {
-                ShellResult(exitCode = 0, stdout = payload, stderr = "")
-            } else {
-                ShellResult(
-                    exitCode = exitCode,
                     stdout = "",
-                    stderr = payload.ifEmpty { "ADB shell command exited with code $exitCode" }
+                    stderr = "ADB command timed out after ${timeoutMs / 1000}s: $command"
                 )
             }
-        } catch (t: Throwable) {
             val errMsg = formatAdbException("ADB exec failed", t)
             logger("ADB", LogLevel.ERROR, errMsg)
             syncConnectionState()
-            ShellResult(exitCode = -1, stdout = "", stderr = errMsg)
+            return@withContext ShellResult(exitCode = -1, stdout = "", stderr = errMsg)
         } finally {
             runCatching { stream?.close() }
         }
     }
 
     private fun failAdbState(message: String) {
-        _adbState.update {
-            it.copy(
-                isConnected = runCatching { isConnected }.getOrDefault(false),
+        val stillConnected = runCatching { transport.isConnected }.getOrDefault(false)
+        _adbState.update { current ->
+            current.copy(
+                isConnected = stillConnected,
+                connectedHost = if (stillConnected) current.connectedHost else "",
+                connectedPort = if (stillConnected) current.connectedPort else -1,
+                shellUid = if (stillConnected) current.shellUid else -1,
                 statusMessage = message,
                 lastError = message
             )
@@ -430,68 +647,169 @@ class DirectAdbManager(
         logger("ADB", LogLevel.ERROR, message)
     }
 
+    internal fun unwrapException(t: Throwable?): Throwable? {
+        var cur: Throwable? = t ?: return null
+        val visited = mutableSetOf<Throwable>()
+        while (cur != null && visited.add(cur)) {
+            when (cur) {
+                is AdbPairingRequiredException,
+                is AdbAuthenticationFailedException,
+                is ConnectException,
+                is SocketTimeoutException,
+                is UnknownHostException,
+                is SSLException -> return cur
+            }
+            val cause = cur.cause ?: break
+            cur = cause
+        }
+        return t
+    }
+
     private fun formatAdbException(prefix: String, t: Throwable): String {
-        val detail = when (t) {
+        val root = unwrapException(t) ?: t
+        val detail = when (root) {
             is AdbPairingRequiredException ->
-                "Device requires pairing first (AdbPairingRequiredException)"
+                "Device requires pairing first (AdbPairingRequiredException). Open Wireless Debugging -> 'Pair device with pairing code'."
             is AdbAuthenticationFailedException ->
                 "ADB key rejected / unauthorized (AdbAuthenticationFailedException). Re-pair or accept 'Allow debugging' popup."
             is ConnectException ->
-                "Connection refused (${t.message}). Verify Wireless Debugging is ON and port number matches."
+                "Connection refused (${root.message ?: "ECONNREFUSED"}). Verify Wireless Debugging is ON and port number matches."
             is SocketTimeoutException ->
-                "Connection timed out (${t.message}). Check host IP/port and Wi-Fi connection."
+                "Connection timed out (${root.message ?: "timeout"}). Check host IP/port and Wi-Fi connection."
+            is UnknownHostException ->
+                "Unreachable host (${root.message ?: "UnknownHostException"}). Check device IP and Wi-Fi."
             is SSLException ->
-                "TLS handshake/pairing rejected (${t.message}). Verify the 6-digit pairing code and port."
-            else ->
-                "${t.javaClass.simpleName}: ${t.message ?: "unknown error"}"
+                "TLS handshake/pairing rejected (${root.message ?: "SSLException"}). Verify the 6-digit pairing code and pairing dialog."
+            is EOFException ->
+                "Connection closed unexpectedly (${root.message ?: "EOF"})."
+            else -> {
+                val msg = root.message ?: t.message
+                if (msg.isNullOrBlank()) root.javaClass.simpleName else "${root.javaClass.simpleName}: $msg"
+            }
         }
         return "$prefix — $detail"
     }
 
-    private fun loadOrCreateKeyPair(): Pair<PrivateKey, Certificate> {
-        val keyFile = File(context.filesDir, "adb_private.pk8")
-        val certFile = File(context.filesDir, "adb_cert.der")
-
-        if (keyFile.exists() && certFile.exists()) {
-            val loaded = runCatching {
-                val kf = KeyFactory.getInstance("RSA")
-                val priv = kf.generatePrivate(PKCS8EncodedKeySpec(keyFile.readBytes()))
-                val cf = CertificateFactory.getInstance("X.509")
-                val cert = cf.generateCertificate(ByteArrayInputStream(certFile.readBytes()))
-                priv to cert
-            }.onFailure { err ->
-                logger("ADB", LogLevel.WARN, "Failed to load saved ADB keypair (${err.message}); regenerating.")
-            }.getOrNull()
-            if (loaded != null) return loaded
-        }
-
-        val keyGen = KeyPairGenerator.getInstance("RSA")
-        keyGen.initialize(2048, SecureRandom())
-        val kp = keyGen.generateKeyPair()
-
-        val subject = X500Name("CN=AirForce,O=AirForceBoost")
-        val notBefore = Date(System.currentTimeMillis() - 86_400_000L)
-        val notAfter = Date(System.currentTimeMillis() + 3650L * 86_400_000L)
-        val serial = BigInteger(64, SecureRandom()).abs().max(BigInteger.ONE)
-
-        val builder = JcaX509v3CertificateBuilder(
-            subject,
-            serial,
-            notBefore,
-            notAfter,
-            subject,
-            kp.public
+    private class AndroidMdnsDiscoveryHandle(
+        context: Context,
+        callbacks: AdbDiscoveryCallbacks
+    ) : AdbDiscoveryHandle {
+        private val delegate = AdbMdnsDiscovery(
+            context = context,
+            onPairingDiscovered = callbacks.onPairingDiscovered,
+            onPairingLost = callbacks.onPairingLost,
+            onConnectDiscovered = callbacks.onConnectDiscovered,
+            onConnectLost = callbacks.onConnectLost,
+            onNetworkChanged = callbacks.onNetworkChanged,
+            onError = callbacks.onError
         )
-        val signer = JcaContentSignerBuilder("SHA256withRSA").build(kp.private)
-        val cert = JcaX509CertificateConverter().getCertificate(builder.build(signer))
 
-        runCatching {
-            keyFile.writeBytes(kp.private.encoded)
-            certFile.writeBytes(cert.encoded)
-        }.onFailure { err ->
-            logger("ADB", LogLevel.WARN, "Could not persist ADB keypair to filesDir: ${err.message}")
+        override fun start() = delegate.start()
+        override fun restart() = delegate.restart()
+        override fun stop() = delegate.stop()
+    }
+
+    private class LibAdbTransportBackend(
+        private val context: Context,
+        private val logger: (tag: String, level: LogLevel, message: String) -> Unit
+    ) : AdbTransportBackend {
+
+        private val privateKey: PrivateKey
+        private val certificate: Certificate
+        private val manager: AbsAdbConnectionManager
+
+        init {
+            val loadedOrCreated = loadOrCreateKeyPair()
+            privateKey = loadedOrCreated.first
+            certificate = loadedOrCreated.second
+
+            manager = object : AbsAdbConnectionManager() {
+                override fun getPrivateKey(): PrivateKey = privateKey
+                override fun getCertificate(): Certificate = certificate
+                override fun getDeviceName(): String = "AirForce@${Build.MODEL}"
+            }.apply {
+                setApi(Build.VERSION.SDK_INT)
+                setTimeout(12, TimeUnit.SECONDS)
+                setThrowOnUnauthorised(false)
+            }
         }
 
-        return kp.private to cert
+        override val isConnected: Boolean
+            get() = manager.isConnected
+
+        override val hostAddress: String
+            get() = manager.hostAddress
+
+        override fun connect(host: String, port: Int): Boolean = manager.connect(host, port)
+
+        override fun pair(host: String, port: Int, pairingCode: String): Boolean =
+            manager.pair(host, port, pairingCode)
+
+        override fun disconnect() {
+            manager.disconnect()
+        }
+
+        override fun openStream(destination: String): AdbStreamHandle {
+            val stream: AdbStream = manager.openStream(destination)
+            return object : AdbStreamHandle {
+                override val isClosed: Boolean get() = stream.isClosed
+                override val isPendingClose: Boolean get() = stream.isPendingClose
+                override fun openInputStream(): InputStream = stream.openInputStream()
+                override fun openOutputStream(): OutputStream = stream.openOutputStream()
+                override fun close() = stream.close()
+            }
+        }
+
+        private fun loadOrCreateKeyPair(): Pair<PrivateKey, Certificate> {
+            val keyFile = File(context.filesDir, "adb_private.pk8")
+            val certFile = File(context.filesDir, "adb_cert.der")
+
+            if (keyFile.exists() && certFile.exists()) {
+                val loaded = runCatching {
+                    val kf = KeyFactory.getInstance("RSA")
+                    val priv = kf.generatePrivate(PKCS8EncodedKeySpec(keyFile.readBytes()))
+                    val cf = CertificateFactory.getInstance("X.509")
+                    val cert = cf.generateCertificate(ByteArrayInputStream(certFile.readBytes()))
+                    priv to cert
+                }.onFailure { err ->
+                    logger("ADB", LogLevel.WARN, "Failed to load saved ADB keypair (${err.message}); regenerating.")
+                }.getOrNull()
+                if (loaded != null) return loaded
+            }
+
+            val keyGen = KeyPairGenerator.getInstance("RSA")
+            keyGen.initialize(2048, SecureRandom())
+            val kp = keyGen.generateKeyPair()
+
+            val subject = X500Name("CN=AirForce,O=AirForceBoost")
+            val notBefore = Date(System.currentTimeMillis() - 86_400_000L)
+            val notAfter = Date(System.currentTimeMillis() + 3650L * 86_400_000L)
+            val serial = BigInteger(64, SecureRandom()).abs().max(BigInteger.ONE)
+
+            val builder = JcaX509v3CertificateBuilder(
+                subject,
+                serial,
+                notBefore,
+                notAfter,
+                subject,
+                kp.public
+            )
+            val signer = JcaContentSignerBuilder("SHA256withRSA").build(kp.private)
+            val cert = JcaX509CertificateConverter().getCertificate(builder.build(signer))
+
+            runCatching {
+                keyFile.writeBytes(kp.private.encoded)
+                certFile.writeBytes(cert.encoded)
+            }.onFailure { err ->
+                logger("ADB", LogLevel.WARN, "Could not persist ADB keypair to filesDir: ${err.message}")
+            }
+
+            return kp.private to cert
+        }
+    }
+
+    companion object {
+        const val EXPECTED_ADB_SHELL_UID = 2000
+        private const val DISCOVERY_TIMEOUT_MS = 6_000L
     }
 }
