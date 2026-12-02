@@ -27,7 +27,7 @@ Every push and pull request runs `.github/workflows/ci.yml` with two jobs:
 1. **`build`**: Decodes the persistent debug signing keystore from the `DEBUG_KEYSTORE_BASE64` GitHub Secret (falling back to an ephemeral `keytool` debug keystore only on forks/PRs without secrets), runs `./gradlew :app:assembleDebug testDebugUnitTest lintDebug --stacktrace`, and uploads `AirForce-debug-apk`. Optional `DEBUG_KEYSTORE_PASSWORD`, `DEBUG_KEY_ALIAS`, and `DEBUG_KEY_PASSWORD` secrets may be set alongside `DEBUG_KEYSTORE_BASE64` (defaulting to `android` / `androiddebugkey` / `android`).
 2. **`release`**: Runs `./gradlew :app:assembleRelease --stacktrace` with R8 minification (`isMinifyEnabled = true`) and resource shrinking (`isShrinkResources = true`) enabled, failing the workflow on any R8/build error and uploading `AirForce-release-unsigned-apk`.
 
-Compose (`androidx.compose.*` `1.13.0`) and Material 3 (`androidx.compose.material3` `1.5.0`) are pinned to stable releases in `gradle/libs.versions.toml`.
+Compose (`androidx.compose.*` `1.12.1`) and Material 3 (`androidx.compose.material3` `1.5.0`) are pinned to stable releases in `gradle/libs.versions.toml` (Compose `1.13.0` requires Android SDK `37.1`, whereas this project compiles against `compileSdk = 37`).
 
 ## License
 Air-Force is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) for the full license text.
