@@ -140,7 +140,6 @@ data class BoostSnapshot(
     val lockscreenSoundsEnabled: String? = null,
     val hapticFeedbackEnabled: String? = null,
     val vibrateOnTouch: String? = null,
-    val cachedAppsFreezer: String? = null,
     val restrictedNetworkingMode: String? = null,
     val vmSwappiness: String? = null,
     val vmMinFreeKbytes: String? = null

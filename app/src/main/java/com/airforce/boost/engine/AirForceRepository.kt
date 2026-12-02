@@ -6,7 +6,9 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -56,8 +58,10 @@ class AirForceRepository(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
-    private val _config = MutableStateFlow(BoostConfig())
-    val config: StateFlow<BoostConfig> = _config.asStateFlow()
+    val config: StateFlow<BoostConfig> = context.airForceDataStore.data
+        .map { prefs -> prefs.toBoostConfig() }
+        .distinctUntilChanged()
+        .stateIn(scope, SharingStarted.Eagerly, BoostConfig())
 
     val boostActive: StateFlow<Boolean> = context.airForceDataStore.data
         .map { prefs -> prefs[Keys.BOOST_DIRTY] ?: false }
@@ -102,28 +106,6 @@ class AirForceRepository(
     init {
         scope.launch {
             context.airForceDataStore.data.collect { prefs ->
-                _config.value = BoostConfig(
-                    targetPackage = prefs[Keys.TARGET_PACKAGE] ?: "com.krafton.bgmilite",
-                    targetActivity = prefs[Keys.TARGET_ACTIVITY] ?: "com.epicgames.ue4.SplashActivity",
-                    refreshRateHz = prefs[Keys.REFRESH_RATE] ?: 60f,
-                    downscaleFactor = prefs[Keys.DOWNSCALE] ?: 0.65f,
-                    targetFps = prefs[Keys.TARGET_FPS] ?: 60,
-                    lockRefreshRate = prefs[Keys.LOCK_REFRESH_RATE] ?: true,
-                    gameModeDownscale = prefs[Keys.GAME_MODE_DOWNSCALE] ?: true,
-                    zeroLatencyTouch = prefs[Keys.ZERO_LATENCY_TOUCH] ?: true,
-                    networkDnsFix = prefs[Keys.NETWORK_DNS_FIX] ?: true,
-                    cloudflarePrivateDns = prefs[Keys.CLOUDFLARE_DNS] ?: false,
-                    blockHeadsUp = prefs[Keys.BLOCK_HEADS_UP] ?: true,
-                    btAudioOptimize = prefs[Keys.BT_AUDIO_OPTIMIZE] ?: true,
-                    dozeWhitelist = prefs[Keys.DOZE_WHITELIST] ?: true,
-                    freezeCpuHogs = prefs[Keys.FREEZE_CPU_HOGS] ?: false,
-                    audioHalFix = prefs[Keys.AUDIO_HAL_FIX] ?: true,
-                    ramCleanup = prefs[Keys.RAM_CLEANUP] ?: true,
-                    rootVmTweaks = prefs[Keys.ROOT_VM_TWEAKS] ?: false,
-                    autoRadioOffOnBoost = prefs[Keys.AUTO_RADIO_OFF] ?: false,
-                    coolDownBatterySaver = prefs[Keys.COOLDOWN_BATTERY_SAVER] ?: true
-                )
-
                 val boostDirty = prefs[Keys.BOOST_DIRTY] ?: false
                 val radioDirty = prefs[Keys.RADIO_OFF_DIRTY] ?: false
                 if (!startupDirtyChecked) {
@@ -146,29 +128,54 @@ class AirForceRepository(
     }
 
     suspend fun updateConfig(transform: (BoostConfig) -> BoostConfig) {
-        val updated = transform(_config.value)
-        _config.value = updated
         context.airForceDataStore.edit { prefs ->
-            prefs[Keys.TARGET_PACKAGE] = updated.targetPackage
-            prefs[Keys.TARGET_ACTIVITY] = updated.targetActivity
-            prefs[Keys.REFRESH_RATE] = updated.refreshRateHz
-            prefs[Keys.DOWNSCALE] = updated.downscaleFactor
-            prefs[Keys.TARGET_FPS] = updated.targetFps
-            prefs[Keys.LOCK_REFRESH_RATE] = updated.lockRefreshRate
-            prefs[Keys.GAME_MODE_DOWNSCALE] = updated.gameModeDownscale
-            prefs[Keys.ZERO_LATENCY_TOUCH] = updated.zeroLatencyTouch
-            prefs[Keys.NETWORK_DNS_FIX] = updated.networkDnsFix
-            prefs[Keys.CLOUDFLARE_DNS] = updated.cloudflarePrivateDns
-            prefs[Keys.BLOCK_HEADS_UP] = updated.blockHeadsUp
-            prefs[Keys.BT_AUDIO_OPTIMIZE] = updated.btAudioOptimize
-            prefs[Keys.DOZE_WHITELIST] = updated.dozeWhitelist
-            prefs[Keys.FREEZE_CPU_HOGS] = updated.freezeCpuHogs
-            prefs[Keys.AUDIO_HAL_FIX] = updated.audioHalFix
-            prefs[Keys.RAM_CLEANUP] = updated.ramCleanup
-            prefs[Keys.ROOT_VM_TWEAKS] = updated.rootVmTweaks
-            prefs[Keys.AUTO_RADIO_OFF] = updated.autoRadioOffOnBoost
-            prefs[Keys.COOLDOWN_BATTERY_SAVER] = updated.coolDownBatterySaver
+            val updated = transform(prefs.toBoostConfig())
+            prefs.writeBoostConfig(updated)
         }
+    }
+
+    private fun Preferences.toBoostConfig(): BoostConfig = BoostConfig(
+        targetPackage = this[Keys.TARGET_PACKAGE] ?: "com.krafton.bgmilite",
+        targetActivity = this[Keys.TARGET_ACTIVITY] ?: "com.epicgames.ue4.SplashActivity",
+        refreshRateHz = this[Keys.REFRESH_RATE] ?: 60f,
+        downscaleFactor = this[Keys.DOWNSCALE] ?: 0.65f,
+        targetFps = this[Keys.TARGET_FPS] ?: 60,
+        lockRefreshRate = this[Keys.LOCK_REFRESH_RATE] ?: true,
+        gameModeDownscale = this[Keys.GAME_MODE_DOWNSCALE] ?: true,
+        zeroLatencyTouch = this[Keys.ZERO_LATENCY_TOUCH] ?: true,
+        networkDnsFix = this[Keys.NETWORK_DNS_FIX] ?: true,
+        cloudflarePrivateDns = this[Keys.CLOUDFLARE_DNS] ?: false,
+        blockHeadsUp = this[Keys.BLOCK_HEADS_UP] ?: true,
+        btAudioOptimize = this[Keys.BT_AUDIO_OPTIMIZE] ?: true,
+        dozeWhitelist = this[Keys.DOZE_WHITELIST] ?: true,
+        freezeCpuHogs = this[Keys.FREEZE_CPU_HOGS] ?: false,
+        audioHalFix = this[Keys.AUDIO_HAL_FIX] ?: true,
+        ramCleanup = this[Keys.RAM_CLEANUP] ?: true,
+        rootVmTweaks = this[Keys.ROOT_VM_TWEAKS] ?: false,
+        autoRadioOffOnBoost = this[Keys.AUTO_RADIO_OFF] ?: false,
+        coolDownBatterySaver = this[Keys.COOLDOWN_BATTERY_SAVER] ?: true
+    )
+
+    private fun MutablePreferences.writeBoostConfig(updated: BoostConfig) {
+        this[Keys.TARGET_PACKAGE] = updated.targetPackage
+        this[Keys.TARGET_ACTIVITY] = updated.targetActivity
+        this[Keys.REFRESH_RATE] = updated.refreshRateHz
+        this[Keys.DOWNSCALE] = updated.downscaleFactor
+        this[Keys.TARGET_FPS] = updated.targetFps
+        this[Keys.LOCK_REFRESH_RATE] = updated.lockRefreshRate
+        this[Keys.GAME_MODE_DOWNSCALE] = updated.gameModeDownscale
+        this[Keys.ZERO_LATENCY_TOUCH] = updated.zeroLatencyTouch
+        this[Keys.NETWORK_DNS_FIX] = updated.networkDnsFix
+        this[Keys.CLOUDFLARE_DNS] = updated.cloudflarePrivateDns
+        this[Keys.BLOCK_HEADS_UP] = updated.blockHeadsUp
+        this[Keys.BT_AUDIO_OPTIMIZE] = updated.btAudioOptimize
+        this[Keys.DOZE_WHITELIST] = updated.dozeWhitelist
+        this[Keys.FREEZE_CPU_HOGS] = updated.freezeCpuHogs
+        this[Keys.AUDIO_HAL_FIX] = updated.audioHalFix
+        this[Keys.RAM_CLEANUP] = updated.ramCleanup
+        this[Keys.ROOT_VM_TWEAKS] = updated.rootVmTweaks
+        this[Keys.AUTO_RADIO_OFF] = updated.autoRadioOffOnBoost
+        this[Keys.COOLDOWN_BATTERY_SAVER] = updated.coolDownBatterySaver
     }
 
     fun dismissOperationStatus() {
@@ -213,12 +220,12 @@ class AirForceRepository(
     }
 
     suspend fun activateBoost(launchGame: Boolean) {
-        if (_isBusy.value) return
-        _isBusy.value = true
+        if (!_isBusy.compareAndSet(expect = false, update = true)) return
         try {
             val priv = executor.privilegeState.value
             val isRoot = priv.isRootBackend
-            val cfg = _config.value
+            val prefsBefore = context.airForceDataStore.data.first()
+            val cfg = prefsBefore.toBoostConfig()
             val now = timeFormat.format(Date())
             executor.log("BOOST", LogLevel.INFO, "Activating Air-Force Pro Gaming Suite (${priv.activeBackend.label})...")
 
@@ -230,7 +237,6 @@ class AirForceRepository(
                 )
             }
 
-            val prefsBefore = context.airForceDataStore.data.first()
             val alreadyDirty = prefsBefore[Keys.BOOST_DIRTY] ?: false
             if (!alreadyDirty) {
                 executor.log("BOOST", LogLevel.INFO, "Capturing pre-boost device settings snapshot...")
@@ -311,16 +317,15 @@ class AirForceRepository(
     }
 
     suspend fun deactivateBoost() {
-        if (_isBusy.value) return
-        _isBusy.value = true
+        if (!_isBusy.compareAndSet(expect = false, update = true)) return
         try {
             val priv = executor.privilegeState.value
             val isRoot = priv.isRootBackend
-            val cfg = _config.value
+            val prefs = context.airForceDataStore.data.first()
+            val cfg = prefs.toBoostConfig()
             val now = timeFormat.format(Date())
             executor.log("COOL-DOWN", LogLevel.INFO, "Restoring saved settings & triggering rapid thermal cool-down...")
 
-            val prefs = context.airForceDataStore.data.first()
             val snapshot = readBoostSnapshot(prefs)
 
             var radioFailures: List<String> = emptyList()
@@ -377,8 +382,7 @@ class AirForceRepository(
     }
 
     suspend fun activateRadioOff() {
-        if (_isBusy.value) return
-        _isBusy.value = true
+        if (!_isBusy.compareAndSet(expect = false, update = true)) return
         try {
             val now = timeFormat.format(Date())
             val (succeeded, failures) = activateRadioOffInternal()
@@ -444,8 +448,7 @@ class AirForceRepository(
     }
 
     suspend fun restoreRadioOff() {
-        if (_isBusy.value) return
-        _isBusy.value = true
+        if (!_isBusy.compareAndSet(expect = false, update = true)) return
         try {
             val now = timeFormat.format(Date())
             val (succeeded, failures) = restoreRadioOffInternal()
@@ -684,10 +687,24 @@ class AirForceRepository(
     }
 
     fun startDiagnosticWatch() {
-        if (_isWatching.value) return
+        if (!_isWatching.compareAndSet(expect = false, update = true)) return
         _sessionHistory.value = emptyList()
         _diagnosticReport.value = null
-        _isWatching.value = true
+        val startedService = runCatching {
+            val intent = Intent(context, TelemetryWatchService::class.java).apply {
+                action = TelemetryWatchService.ACTION_START
+            }
+            ContextCompat.startForegroundService(context, intent)
+            true
+        }.getOrDefault(false)
+        if (!startedService) {
+            ensureWatchLoopRunning()
+        }
+    }
+
+    internal fun ensureWatchLoopRunning() {
+        if (!_isWatching.value) _isWatching.value = true
+        if (watchJob?.isActive == true) return
         watchJob = scope.launch {
             resetJankCounter()
             executor.log("DIAG", LogLevel.INFO, "Live Diagnostic Watch started (5s light / 30s heavy interval)")
@@ -710,14 +727,21 @@ class AirForceRepository(
         }
     }
 
-    fun stopDiagnosticWatchAndAnalyze() {
-        _isWatching.value = false
+    fun stopDiagnosticWatchAndAnalyze(fromService: Boolean = false) {
+        val wasWatching = _isWatching.getAndSet(false)
         watchJob?.cancel()
         watchJob = null
-        val history = _sessionHistory.value.ifEmpty { listOf(_telemetry.value) }
-        val report = CommandScripts.analyzeSession(history)
-        _diagnosticReport.value = report
-        executor.log("DIAG", LogLevel.SUCCESS, "Diagnostic report generated (${report.totalSnapshots} snapshots)")
+        if (!fromService) {
+            runCatching {
+                context.stopService(Intent(context, TelemetryWatchService::class.java))
+            }
+        }
+        if (wasWatching || _diagnosticReport.value == null) {
+            val history = _sessionHistory.value.ifEmpty { listOf(_telemetry.value) }
+            val report = CommandScripts.analyzeSession(history)
+            _diagnosticReport.value = report
+            executor.log("DIAG", LogLevel.SUCCESS, "Diagnostic report generated (${report.totalSnapshots} snapshots)")
+        }
     }
 
     fun generateReportFromCurrent() {
@@ -797,7 +821,6 @@ class AirForceRepository(
         val lockSounds = if (cfg.audioHalFix) readSetting("system", "lockscreen_sounds_enabled") else null
         val haptic = if (cfg.audioHalFix) readSetting("system", "haptic_feedback_enabled") else null
         val vibrateTouch = if (cfg.audioHalFix) readSetting("system", "vibrate_on_touch") else null
-        val freezer = if (cfg.ramCleanup) readSetting("global", "cached_apps_freezer") else null
         val restrictedNet = if (cfg.ramCleanup) readSetting("global", "restricted_networking_mode") else null
         val swappiness = if (isRoot && cfg.rootVmTweaks) CommandScripts.parseSysctlValue(executor.exec("cat /proc/sys/vm/swappiness")) else null
         val minFree = if (isRoot && cfg.rootVmTweaks) CommandScripts.parseSysctlValue(executor.exec("cat /proc/sys/vm/min_free_kbytes")) else null
@@ -831,7 +854,6 @@ class AirForceRepository(
             lockscreenSoundsEnabled = lockSounds,
             hapticFeedbackEnabled = haptic,
             vibrateOnTouch = vibrateTouch,
-            cachedAppsFreezer = freezer,
             restrictedNetworkingMode = restrictedNet,
             vmSwappiness = swappiness,
             vmMinFreeKbytes = minFree
@@ -917,7 +939,6 @@ class AirForceRepository(
             p.putOrRemove(Keys.SNAP_BOOST_LOCK_SOUND, s.lockscreenSoundsEnabled)
             p.putOrRemove(Keys.SNAP_BOOST_HAPTIC, s.hapticFeedbackEnabled)
             p.putOrRemove(Keys.SNAP_BOOST_VIBRATE_TOUCH, s.vibrateOnTouch)
-            p.putOrRemove(Keys.SNAP_BOOST_FREEZER, s.cachedAppsFreezer)
             p.putOrRemove(Keys.SNAP_BOOST_RESTRICTED_NET, s.restrictedNetworkingMode)
             p.putOrRemove(Keys.SNAP_BOOST_VM_SWAPPINESS, s.vmSwappiness)
             p.putOrRemove(Keys.SNAP_BOOST_VM_MIN_FREE, s.vmMinFreeKbytes)
@@ -953,7 +974,6 @@ class AirForceRepository(
         lockscreenSoundsEnabled = p[Keys.SNAP_BOOST_LOCK_SOUND],
         hapticFeedbackEnabled = p[Keys.SNAP_BOOST_HAPTIC],
         vibrateOnTouch = p[Keys.SNAP_BOOST_VIBRATE_TOUCH],
-        cachedAppsFreezer = p[Keys.SNAP_BOOST_FREEZER],
         restrictedNetworkingMode = p[Keys.SNAP_BOOST_RESTRICTED_NET],
         vmSwappiness = p[Keys.SNAP_BOOST_VM_SWAPPINESS],
         vmMinFreeKbytes = p[Keys.SNAP_BOOST_VM_MIN_FREE]
@@ -971,7 +991,7 @@ class AirForceRepository(
                 Keys.SNAP_BOOST_AUDIO_PREF, Keys.SNAP_BOOST_A2DP_HD, Keys.SNAP_BOOST_STANDBY_BUCKET,
                 Keys.SNAP_BOOST_MUTE_STREAMS, Keys.SNAP_BOOST_SOUND_FX,
                 Keys.SNAP_BOOST_DTMF, Keys.SNAP_BOOST_LOCK_SOUND, Keys.SNAP_BOOST_HAPTIC,
-                Keys.SNAP_BOOST_VIBRATE_TOUCH, Keys.SNAP_BOOST_FREEZER, Keys.SNAP_BOOST_RESTRICTED_NET,
+                Keys.SNAP_BOOST_VIBRATE_TOUCH, Keys.SNAP_BOOST_RESTRICTED_NET,
                 Keys.SNAP_BOOST_VM_SWAPPINESS, Keys.SNAP_BOOST_VM_MIN_FREE
             ).forEach { p.remove(it) }
             p.remove(Keys.SNAP_BOOST_DOZE_WL)
@@ -1075,7 +1095,6 @@ class AirForceRepository(
         val SNAP_BOOST_LOCK_SOUND = stringPreferencesKey("snap_boost_lock_sound")
         val SNAP_BOOST_HAPTIC = stringPreferencesKey("snap_boost_haptic")
         val SNAP_BOOST_VIBRATE_TOUCH = stringPreferencesKey("snap_boost_vibrate_touch")
-        val SNAP_BOOST_FREEZER = stringPreferencesKey("snap_boost_freezer")
         val SNAP_BOOST_RESTRICTED_NET = stringPreferencesKey("snap_boost_restricted_net")
         val SNAP_BOOST_VM_SWAPPINESS = stringPreferencesKey("snap_boost_vm_swappiness")
         val SNAP_BOOST_VM_MIN_FREE = stringPreferencesKey("snap_boost_vm_min_free")

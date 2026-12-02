@@ -26,29 +26,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import org.bouncycastle.asn1.x500.X500Name
-import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
-import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
-import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
-import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.EOFException
-import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.math.BigInteger
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import java.security.KeyFactory
-import java.security.KeyPairGenerator
 import java.security.PrivateKey
-import java.security.SecureRandom
 import java.security.cert.Certificate
-import java.security.cert.CertificateFactory
-import java.security.spec.PKCS8EncodedKeySpec
-import java.util.Date
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
@@ -714,43 +701,51 @@ class DirectAdbManager internal constructor(
         private val logger: (tag: String, level: LogLevel, message: String) -> Unit
     ) : AdbTransportBackend {
 
-        private val privateKey: PrivateKey
-        private val certificate: Certificate
-        private val manager: AbsAdbConnectionManager
+        private val managerLock = Any()
+        @Volatile
+        private var managerOrNull: AbsAdbConnectionManager? = null
 
-        init {
-            val loadedOrCreated = loadOrCreateKeyPair()
-            privateKey = loadedOrCreated.first
-            certificate = loadedOrCreated.second
-
-            manager = object : AbsAdbConnectionManager() {
-                override fun getPrivateKey(): PrivateKey = privateKey
-                override fun getCertificate(): Certificate = certificate
-                override fun getDeviceName(): String = "AirForce@${Build.MODEL}"
-            }.apply {
-                setApi(Build.VERSION.SDK_INT)
-                setTimeout(12, TimeUnit.SECONDS)
-                setThrowOnUnauthorised(false)
+        private fun getOrCreateManager(): AbsAdbConnectionManager {
+            managerOrNull?.let { return it }
+            return synchronized(managerLock) {
+                managerOrNull ?: run {
+                    val (privateKey, certificate) = AdbKeyStorage(
+                        filesDir = context.filesDir,
+                        logger = logger
+                    ).loadOrCreateKeyPair()
+                    val created = object : AbsAdbConnectionManager() {
+                        override fun getPrivateKey(): PrivateKey = privateKey
+                        override fun getCertificate(): Certificate = certificate
+                        override fun getDeviceName(): String = "AirForce@${Build.MODEL}"
+                    }.apply {
+                        setApi(Build.VERSION.SDK_INT)
+                        setTimeout(12, TimeUnit.SECONDS)
+                        setThrowOnUnauthorised(false)
+                    }
+                    managerOrNull = created
+                    created
+                }
             }
         }
 
         override val isConnected: Boolean
-            get() = manager.isConnected
+            get() = managerOrNull?.isConnected == true
 
         override val hostAddress: String
-            get() = manager.hostAddress
+            get() = managerOrNull?.hostAddress.orEmpty()
 
-        override fun connect(host: String, port: Int): Boolean = manager.connect(host, port)
+        override fun connect(host: String, port: Int): Boolean =
+            getOrCreateManager().connect(host, port)
 
         override fun pair(host: String, port: Int, pairingCode: String): Boolean =
-            manager.pair(host, port, pairingCode)
+            getOrCreateManager().pair(host, port, pairingCode)
 
         override fun disconnect() {
-            manager.disconnect()
+            managerOrNull?.disconnect()
         }
 
         override fun openStream(destination: String): AdbStreamHandle {
-            val stream: AdbStream = manager.openStream(destination)
+            val stream: AdbStream = getOrCreateManager().openStream(destination)
             return object : AdbStreamHandle {
                 override val isClosed: Boolean get() = stream.isClosed
                 override val isPendingClose: Boolean get() = stream.isPendingClose
@@ -758,53 +753,6 @@ class DirectAdbManager internal constructor(
                 override fun openOutputStream(): OutputStream = stream.openOutputStream()
                 override fun close() = stream.close()
             }
-        }
-
-        private fun loadOrCreateKeyPair(): Pair<PrivateKey, Certificate> {
-            val keyFile = File(context.filesDir, "adb_private.pk8")
-            val certFile = File(context.filesDir, "adb_cert.der")
-
-            if (keyFile.exists() && certFile.exists()) {
-                val loaded = runCatching {
-                    val kf = KeyFactory.getInstance("RSA")
-                    val priv = kf.generatePrivate(PKCS8EncodedKeySpec(keyFile.readBytes()))
-                    val cf = CertificateFactory.getInstance("X.509")
-                    val cert = cf.generateCertificate(ByteArrayInputStream(certFile.readBytes()))
-                    priv to cert
-                }.onFailure { err ->
-                    logger("ADB", LogLevel.WARN, "Failed to load saved ADB keypair (${err.message}); regenerating.")
-                }.getOrNull()
-                if (loaded != null) return loaded
-            }
-
-            val keyGen = KeyPairGenerator.getInstance("RSA")
-            keyGen.initialize(2048, SecureRandom())
-            val kp = keyGen.generateKeyPair()
-
-            val subject = X500Name("CN=AirForce,O=AirForceBoost")
-            val notBefore = Date(System.currentTimeMillis() - 86_400_000L)
-            val notAfter = Date(System.currentTimeMillis() + 3650L * 86_400_000L)
-            val serial = BigInteger(64, SecureRandom()).abs().max(BigInteger.ONE)
-
-            val builder = JcaX509v3CertificateBuilder(
-                subject,
-                serial,
-                notBefore,
-                notAfter,
-                subject,
-                kp.public
-            )
-            val signer = JcaContentSignerBuilder("SHA256withRSA").build(kp.private)
-            val cert = JcaX509CertificateConverter().getCertificate(builder.build(signer))
-
-            runCatching {
-                keyFile.writeBytes(kp.private.encoded)
-                certFile.writeBytes(cert.encoded)
-            }.onFailure { err ->
-                logger("ADB", LogLevel.WARN, "Could not persist ADB keypair to filesDir: ${err.message}")
-            }
-
-            return kp.private to cert
         }
     }
 

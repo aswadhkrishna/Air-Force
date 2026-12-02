@@ -344,8 +344,8 @@ fun CommandScreen(viewModel: AirForceViewModel) {
                 )
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
                 ModuleToggleRow(
-                    title = "RAM Trim & Cached-Apps Freezer",
-                    subtitle = "Enables cached-apps freezer & trims 512MB app caches",
+                    title = "RAM Trim & Network Unrestrict",
+                    subtitle = "Trims 512MB app caches & disables restricted networking",
                     checked = config.ramCleanup,
                     onCheckedChange = { checked ->
                         viewModel.updateConfig { it.copy(ramCleanup = checked) }

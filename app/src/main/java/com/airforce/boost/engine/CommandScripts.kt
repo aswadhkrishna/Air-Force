@@ -192,7 +192,6 @@ object CommandScripts {
         }
 
         if (config.ramCleanup) {
-            steps += CommandStep("Enable cached-apps freezer", "settings put global cached_apps_freezer enabled")
             steps += CommandStep("Disable restricted networking mode", "settings put global restricted_networking_mode 0")
             steps += CommandStep("Trim 512MB app caches", "pm trim-caches 512M")
         }
@@ -294,7 +293,6 @@ object CommandScripts {
             buildRestoreSettingStep("Restore vivo_spatializer_mode", "secure", "vivo_spatializer_mode", snapshot.vivoSpatializerMode),
             buildRestoreSettingStep("Restore audio_preference_state", "system", "audio_preference_state", snapshot.audioPreferenceState),
             buildRestoreSettingStep("Restore is_a2dp_hd_codec_list_enable_for_bt", "global", "is_a2dp_hd_codec_list_enable_for_bt", snapshot.a2dpHdCodecEnable),
-            buildRestoreSettingStep("Restore cached_apps_freezer", "global", "cached_apps_freezer", snapshot.cachedAppsFreezer),
             buildRestoreSettingStep("Restore restricted_networking_mode", "global", "restricted_networking_mode", snapshot.restrictedNetworkingMode)
         ).forEach { steps += it }
 

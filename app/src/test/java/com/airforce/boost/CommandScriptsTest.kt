@@ -59,6 +59,7 @@ class CommandScriptsTest {
         assertFalse(allCmds.contains("auto_time"))
         assertFalse(allCmds.contains("assistant"))
         assertFalse(allCmds.contains("com.android.sync"))
+        assertFalse(allCmds.contains("cached_apps_freezer"))
         assertFalse(allCmds.contains("drop_caches"))
         assertFalse(allCmds.contains("min_free_kbytes"))
 
