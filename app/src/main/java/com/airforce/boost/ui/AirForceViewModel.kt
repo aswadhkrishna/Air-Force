@@ -19,6 +19,7 @@ class AirForceViewModel(
     val config = repository.config
     val boostActive = repository.boostActive
     val radioOffActive = repository.radioOffActive
+    val dirtyRestoreState = repository.dirtyRestoreState
     val radioStatus = repository.radioStatus
     val telemetry = repository.telemetry
     val sessionHistory = repository.sessionHistory
@@ -96,6 +97,16 @@ class AirForceViewModel(
 
     fun dismissOperationStatus() {
         repository.dismissOperationStatus()
+    }
+
+    fun restoreDirtyState() {
+        viewModelScope.launch {
+            repository.restoreDirtyState()
+        }
+    }
+
+    fun dismissDirtyBanner() {
+        repository.dismissDirtyBanner()
     }
 
     fun setExecutionMode(mode: ExecutionMode) {

@@ -2,10 +2,12 @@ package com.airforce.boost
 
 import com.airforce.boost.engine.CommandScripts
 import com.airforce.boost.model.BoostConfig
+import com.airforce.boost.model.BoostSnapshot
 import com.airforce.boost.model.CpuHogProcess
 import com.airforce.boost.model.ExecutionBackend
 import com.airforce.boost.model.ExecutionMode
 import com.airforce.boost.model.PrivilegeState
+import com.airforce.boost.model.RadioSnapshot
 import com.airforce.boost.model.TelemetrySnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -43,11 +45,125 @@ class CommandScriptsTest {
         assertTrue(allCmds.contains("heads_up_notifications_enabled 0"))
         assertTrue(allCmds.contains("dumpsys deviceidle whitelist +com.krafton.bgmilite"))
         assertTrue(allCmds.contains("pm trim-caches 512M"))
+        assertFalse(allCmds.contains("auto_time"))
         assertFalse(allCmds.contains("drop_caches"))
 
         val stepsRoot = CommandScripts.buildBoostOnSteps(cfg, isRoot = true)
         val rootCmds = stepsRoot.joinToString("\n") { it.command }
         assertTrue(rootCmds.contains("drop_caches"))
+    }
+
+    @Test
+    fun buildBoostOffSteps_restoresSavedOriginalsWithoutHardcodedDefaults() {
+        val cfg = BoostConfig(coolDownBatterySaver = false)
+        val emptyRestore = CommandScripts.buildBoostOffSteps(cfg, isRoot = true, snapshot = BoostSnapshot())
+            .joinToString("\n") { it.command }
+        assertFalse(emptyRestore.contains("90.0"))
+        assertFalse(emptyRestore.contains("60.0"))
+        assertFalse(emptyRestore.contains("opportunistic"))
+        assertFalse(emptyRestore.contains("GsaVoiceInteractionService"))
+        assertFalse(emptyRestore.contains("4096"))
+        assertFalse(emptyRestore.contains("auto_time"))
+
+        val snapshot = BoostSnapshot(
+            targetPackage = "com.pubg.imobile",
+            lowPower = "0",
+            peakRefreshRate = "120.0",
+            minRefreshRate = "30.0",
+            gameMode = "performance",
+            windowAnimationScale = "0.5",
+            transitionAnimationScale = "0.5",
+            animatorDurationScale = "0.5",
+            tapDurationThreshold = "100",
+            touchBlockingPeriod = "250",
+            wifiScanAlwaysEnabled = "0",
+            wifiPowerSave = "60",
+            privateDnsMode = "hostname",
+            privateDnsSpecifier = "dns.google",
+            headsUpNotificationsEnabled = "1",
+            bleScanAlwaysEnabled = "0",
+            wasDeviceIdleWhitelisted = false,
+            standbyBucket = "working_set",
+            muteStreamsAffected = "46",
+            soundEffectsEnabled = "1",
+            dtmfTone = "0",
+            lockscreenSoundsEnabled = "1",
+            hapticFeedbackEnabled = "1",
+            vibrateOnTouch = "0",
+            vmSwappiness = "100",
+            vmMinFreeKbytes = "16384"
+        )
+        val cmds = CommandScripts.buildBoostOffSteps(cfg, isRoot = true, snapshot = snapshot)
+            .joinToString("\n") { it.command }
+
+        assertTrue(cmds.contains("peak_refresh_rate 120.0"))
+        assertTrue(cmds.contains("min_refresh_rate 30.0"))
+        assertTrue(cmds.contains("cmd game mode performance com.pubg.imobile"))
+        assertTrue(cmds.contains("tap_duration_threshold 100"))
+        assertTrue(cmds.contains("touch_blocking_period 250"))
+        assertTrue(cmds.contains("private_dns_mode hostname"))
+        assertTrue(cmds.contains("private_dns_specifier dns.google"))
+        assertTrue(cmds.contains("mute_streams_affected 46"))
+        assertTrue(cmds.contains("dtmf_tone 0"))
+        assertTrue(cmds.contains("vibrate_on_touch 0"))
+        assertTrue(cmds.contains("dumpsys deviceidle whitelist -com.pubg.imobile"))
+        assertTrue(cmds.contains("am set-standby-bucket com.pubg.imobile working_set"))
+        assertTrue(cmds.contains("echo 100 > /proc/sys/vm/swappiness"))
+        assertTrue(cmds.contains("echo 16384 > /proc/sys/vm/min_free_kbytes"))
+    }
+
+    @Test
+    fun buildBoostOffSteps_preservesExistingWhitelistAndDeletesUnsetKeys() {
+        val snapshot = BoostSnapshot(
+            targetPackage = "com.krafton.bgmilite",
+            wasDeviceIdleWhitelisted = true,
+            privateDnsMode = BoostSnapshot.UNSET,
+            privateDnsSpecifier = BoostSnapshot.UNSET,
+            tapDurationThreshold = BoostSnapshot.UNSET
+        )
+        val cmds = CommandScripts.buildBoostOffSteps(BoostConfig(), isRoot = false, snapshot = snapshot)
+            .joinToString("\n") { it.command }
+
+        assertFalse(cmds.contains("dumpsys deviceidle whitelist -"))
+        assertTrue(cmds.contains("settings delete global private_dns_mode"))
+        assertTrue(cmds.contains("settings delete global private_dns_specifier"))
+        assertTrue(cmds.contains("settings delete secure tap_duration_threshold"))
+    }
+
+    @Test
+    fun buildRadioOffOffSteps_restoresSavedOriginalsAndLeavesOffRadiosOff() {
+        val snapshotAllOff = RadioSnapshot(
+            mobileDataOn = true,
+            wifiOn = false,
+            wifiWasPreserved = false,
+            bluetoothOn = false,
+            btWasKeptOn = false,
+            nfcOn = false,
+            locationMode = "0",
+            locationGlobalKillSwitch = "0"
+        )
+        val cmdsOff = CommandScripts.buildRadioOffOffSteps(snapshotAllOff).joinToString("\n") { it.command }
+        assertFalse(cmdsOff.contains("svc wifi enable"))
+        assertFalse(cmdsOff.contains("svc bluetooth enable"))
+        assertFalse(cmdsOff.contains("svc nfc enable"))
+        assertFalse(cmdsOff.contains("location_mode 3"))
+        assertTrue(cmdsOff.contains("location_mode 0"))
+
+        val snapshotAllOn = RadioSnapshot(
+            mobileDataOn = false,
+            wifiOn = true,
+            wifiWasPreserved = false,
+            bluetoothOn = true,
+            btWasKeptOn = false,
+            nfcOn = true,
+            locationMode = "1"
+        )
+        val cmdsOn = CommandScripts.buildRadioOffOffSteps(snapshotAllOn).joinToString("\n") { it.command }
+        assertTrue(cmdsOn.contains("svc wifi enable"))
+        assertTrue(cmdsOn.contains("svc bluetooth enable"))
+        assertTrue(cmdsOn.contains("svc nfc enable"))
+        assertTrue(cmdsOn.contains("svc data disable"))
+        assertTrue(cmdsOn.contains("location_mode 1"))
     }
 
     @Test

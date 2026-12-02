@@ -31,6 +31,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.airforce.boost.model.DirtyRestoreState
 import com.airforce.boost.model.ExecutionBackend
 import com.airforce.boost.model.OperationStatus
 import com.airforce.boost.model.PrivilegeState
@@ -239,6 +240,61 @@ fun OperationStatusBanner(
                 fontSize = 11.sp,
                 color = AirForceColors.TextPrimary
             )
+        }
+    }
+}
+
+@Composable
+fun DirtyRestoreBanner(
+    state: DirtyRestoreState,
+    isBusy: Boolean,
+    onRestoreNow: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val activeLabels = listOfNotNull(
+        if (state.boostDirty) "Boost" else null,
+        if (state.radioOffDirty) "RadioOff" else null
+    ).joinToString(" & ")
+
+    TacticalCard(
+        modifier = modifier,
+        borderColor = AirForceColors.AmberAlert.copy(alpha = 0.75f),
+        containerColor = AirForceColors.AmberAlert.copy(alpha = 0.12f)
+    ) {
+        Text(
+            text = "UNRESTORED SESSION DETECTED ($activeLabels)",
+            style = MaterialTheme.typography.titleMedium,
+            color = AirForceColors.AmberAlert,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Previous $activeLabels tweaks were left active on this device. Restore saved original settings now.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = AirForceColors.TextPrimary
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = onRestoreNow,
+                enabled = !isBusy,
+                border = BorderStroke(1.dp, AirForceColors.AmberAlert),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AirForceColors.AmberAlert)
+            ) {
+                Text("Restore now", fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+                onClick = onDismiss,
+                enabled = !isBusy,
+                border = BorderStroke(1.dp, AirForceColors.HairlineBorder),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AirForceColors.TextSecondary)
+            ) {
+                Text("Dismiss")
+            }
         }
     }
 }

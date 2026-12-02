@@ -107,6 +107,74 @@ data class BoostConfig(
     val coolDownBatterySaver: Boolean = true
 )
 
+data class BoostSnapshot(
+    val targetPackage: String = "",
+    val lowPower: String? = null,
+    val peakRefreshRate: String? = null,
+    val minRefreshRate: String? = null,
+    val gameMode: String? = null,
+    val windowAnimationScale: String? = null,
+    val transitionAnimationScale: String? = null,
+    val animatorDurationScale: String? = null,
+    val tapDurationThreshold: String? = null,
+    val touchBlockingPeriod: String? = null,
+    val wifiScanAlwaysEnabled: String? = null,
+    val wifiPowerSave: String? = null,
+    val privateDnsMode: String? = null,
+    val privateDnsSpecifier: String? = null,
+    val headsUpNotificationsEnabled: String? = null,
+    val bleScanAlwaysEnabled: String? = null,
+    val bluetoothDisableAbsoluteVolume: String? = null,
+    val vivoSpatializerMode: String? = null,
+    val audioPreferenceState: String? = null,
+    val a2dpHdCodecEnable: String? = null,
+    val wasDeviceIdleWhitelisted: Boolean? = null,
+    val standbyBucket: String? = null,
+    val debugSfLatchUnsignaled: String? = null,
+    val debugSfHw: String? = null,
+    val debugEnabletr: String? = null,
+    val assistant: String? = null,
+    val muteStreamsAffected: String? = null,
+    val soundEffectsEnabled: String? = null,
+    val dtmfTone: String? = null,
+    val lockscreenSoundsEnabled: String? = null,
+    val hapticFeedbackEnabled: String? = null,
+    val vibrateOnTouch: String? = null,
+    val cachedAppsFreezer: String? = null,
+    val restrictedNetworkingMode: String? = null,
+    val vmSwappiness: String? = null,
+    val vmMinFreeKbytes: String? = null
+) {
+    companion object {
+        const val UNSET = "__AF_UNSET__"
+    }
+}
+
+data class RadioSnapshot(
+    val mobileDataOn: Boolean? = null,
+    val wifiOn: Boolean? = null,
+    val wifiWasPreserved: Boolean = false,
+    val bluetoothOn: Boolean? = null,
+    val btWasKeptOn: Boolean = false,
+    val nfcOn: Boolean? = null,
+    val locationMode: String? = null,
+    val locationGlobalKillSwitch: String? = null,
+    val wifiScanAlwaysEnabled: String? = null,
+    val wifiWakeupEnabled: String? = null,
+    val bleScanAlwaysEnabled: String? = null,
+    val bluetoothDisableAbsoluteVolume: String? = null,
+    val preferredNetworkMode: String? = null,
+    val cdsMode: String? = null,
+    val alwaysOnVpnLockdown: String? = null,
+    val wifiP2pPendingFactoryReset: String? = null
+)
+
+data class DirtyRestoreState(
+    val boostDirty: Boolean = false,
+    val radioOffDirty: Boolean = false,
+    val showBanner: Boolean = false
+)
+
 data class RadioStatus(
     val mobileDataOn: Boolean = true,
     val wifiOn: Boolean = false,

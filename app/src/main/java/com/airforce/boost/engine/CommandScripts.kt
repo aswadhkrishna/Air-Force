@@ -1,11 +1,14 @@
 package com.airforce.boost.engine
 
 import com.airforce.boost.model.BoostConfig
+import com.airforce.boost.model.BoostSnapshot
 import com.airforce.boost.model.CpuHogProcess
 import com.airforce.boost.model.DiagnosticFinding
 import com.airforce.boost.model.DiagnosticReport
 import com.airforce.boost.model.FindingSeverity
+import com.airforce.boost.model.RadioSnapshot
 import com.airforce.boost.model.RadioStatus
+import com.airforce.boost.model.ShellResult
 import com.airforce.boost.model.TelemetrySnapshot
 import java.util.Locale
 
@@ -110,7 +113,6 @@ object CommandScripts {
             steps += CommandStep(
                 "Freeze CPU hogs (Sync, GMS, Assistant & social apps)",
                 "content call --uri content://com.android.sync/settings --method set_sync_automatically --extra value:b:0; " +
-                    "settings put global auto_time 0 && " +
                     "am kill com.google.android.gms; " +
                     "am kill com.google.android.gms.unstable; " +
                     "am kill com.google.android.gms.persistent; " +
@@ -150,57 +152,153 @@ object CommandScripts {
         return steps
     }
 
-    fun buildBoostOffSteps(config: BoostConfig, isRoot: Boolean): List<CommandStep> {
-        val pkg = sanitizeIdentifier(config.targetPackage, "com.krafton.bgmilite")
+    private fun buildRestoreSettingCmd(namespace: String, key: String, saved: String?): String? {
+        if (saved == null) return null
+        return if (saved == BoostSnapshot.UNSET) {
+            "settings delete $namespace $key"
+        } else {
+            "settings put $namespace $key $saved"
+        }
+    }
+
+    private fun buildRestorePropCmd(prop: String, saved: String?): String? {
+        if (saved == null) return null
+        val value = if (saved == BoostSnapshot.UNSET) "" else saved
+        return "setprop $prop \"$value\""
+    }
+
+    fun buildBoostOffSteps(
+        config: BoostConfig,
+        isRoot: Boolean,
+        snapshot: BoostSnapshot = BoostSnapshot()
+    ): List<CommandStep> {
+        val pkg = sanitizeIdentifier(snapshot.targetPackage.ifBlank { config.targetPackage }, "com.krafton.bgmilite")
         val killCmds = CPU_HOG_PACKAGES_OFF.joinToString("; ") { "am kill $it" }
         val steps = mutableListOf(
             CommandStep(
                 "Restore account auto-sync & trim heavy tasks",
-                "$killCmds; content call --uri content://com.android.sync/settings --method set_sync_automatically --extra value:b:1; settings put global auto_time 1"
+                "$killCmds; content call --uri content://com.android.sync/settings --method set_sync_automatically --extra value:b:1"
             )
         )
 
         if (isRoot) {
-            steps += CommandStep(
-                "Restore default kernel VM swappiness",
-                "echo 60 > /proc/sys/vm/swappiness && echo 4096 > /proc/sys/vm/min_free_kbytes"
+            val vmCmds = listOfNotNull(
+                snapshot.vmSwappiness?.takeIf { it.isNotBlank() && it != BoostSnapshot.UNSET }
+                    ?.let { "echo $it > /proc/sys/vm/swappiness" },
+                snapshot.vmMinFreeKbytes?.takeIf { it.isNotBlank() && it != BoostSnapshot.UNSET }
+                    ?.let { "echo $it > /proc/sys/vm/min_free_kbytes" }
             )
+            if (vmCmds.isNotEmpty()) {
+                steps += CommandStep(
+                    "Restore saved kernel VM swappiness & min_free_kbytes",
+                    vmCmds.joinToString(" && ")
+                )
+            }
         }
 
-        steps += CommandStep(
-            "Restore Assistant, system sounds & haptics",
-            "settings put secure assistant com.google.android.googlequicksearchbox/com.google.android.voiceinteract.GsaVoiceInteractionService; " +
-                "settings put system sound_effects_enabled 1 && " +
-                "settings put system dtmf_tone 1 && " +
-                "settings put system lockscreen_sounds_enabled 1 && " +
-                "settings put system haptic_feedback_enabled 1 && " +
-                "settings put system vibrate_on_touch 1"
+        val soundAndAssistantCmds = listOfNotNull(
+            buildRestoreSettingCmd("secure", "assistant", snapshot.assistant),
+            buildRestoreSettingCmd("system", "mute_streams_affected", snapshot.muteStreamsAffected),
+            buildRestoreSettingCmd("system", "sound_effects_enabled", snapshot.soundEffectsEnabled),
+            buildRestoreSettingCmd("system", "dtmf_tone", snapshot.dtmfTone),
+            buildRestoreSettingCmd("system", "lockscreen_sounds_enabled", snapshot.lockscreenSoundsEnabled),
+            buildRestoreSettingCmd("system", "haptic_feedback_enabled", snapshot.hapticFeedbackEnabled),
+            buildRestoreSettingCmd("system", "vibrate_on_touch", snapshot.vibrateOnTouch)
         )
+        if (soundAndAssistantCmds.isNotEmpty()) {
+            steps += CommandStep(
+                "Restore saved Assistant, system sounds & haptics",
+                soundAndAssistantCmds.joinToString(" && ")
+            )
+        }
 
         if (config.coolDownBatterySaver) {
             steps += CommandStep(
                 "Engage Battery Saver for rapid thermal cool-down",
                 "settings put global low_power 1"
             )
+        } else {
+            buildRestoreSettingCmd("global", "low_power", snapshot.lowPower)?.let { cmd ->
+                steps += CommandStep("Restore saved Low Power mode", cmd)
+            }
         }
 
-        steps += CommandStep(
-            "Restore 90Hz display & standard game mode",
-            "settings put system peak_refresh_rate 90.0 && settings put system min_refresh_rate 60.0 && cmd game mode standard $pkg"
-        )
+        val displayAndGameCmds = mutableListOf<String>()
+        buildRestoreSettingCmd("system", "peak_refresh_rate", snapshot.peakRefreshRate)?.let { displayAndGameCmds += it }
+        buildRestoreSettingCmd("system", "min_refresh_rate", snapshot.minRefreshRate)?.let { displayAndGameCmds += it }
+        if (snapshot.gameMode != null) {
+            displayAndGameCmds += "cmd game reset $pkg"
+            if (snapshot.gameMode in setOf("standard", "performance", "battery", "custom")) {
+                displayAndGameCmds += "cmd game mode ${snapshot.gameMode} $pkg"
+            }
+        }
+        if (displayAndGameCmds.isNotEmpty()) {
+            steps += CommandStep(
+                "Restore saved display refresh rate & game mode",
+                displayAndGameCmds.joinToString(" && ")
+            )
+        }
 
-        steps += CommandStep(
-            "Restore 1.0x animations, WiFi scan & opportunistic DNS",
-            "settings put global window_animation_scale 1.0 && settings put global transition_animation_scale 1.0 && settings put global animator_duration_scale 1.0 && " +
-                "settings put global wifi_scan_always_enabled 1 && settings put global wifi_power_save 120 && settings put global private_dns_mode opportunistic"
+        val touchAndAnimCmds = listOfNotNull(
+            buildRestoreSettingCmd("global", "window_animation_scale", snapshot.windowAnimationScale),
+            buildRestoreSettingCmd("global", "transition_animation_scale", snapshot.transitionAnimationScale),
+            buildRestoreSettingCmd("global", "animator_duration_scale", snapshot.animatorDurationScale),
+            buildRestoreSettingCmd("secure", "tap_duration_threshold", snapshot.tapDurationThreshold),
+            buildRestoreSettingCmd("secure", "touch_blocking_period", snapshot.touchBlockingPeriod)
         )
+        if (touchAndAnimCmds.isNotEmpty()) {
+            steps += CommandStep(
+                "Restore saved animation scales & touch thresholds",
+                touchAndAnimCmds.joinToString(" && ")
+            )
+        }
 
-        steps += CommandStep(
-            "Restore notification banners, BLE scan & Doze whitelist",
-            "settings put global heads_up_notifications_enabled 1 && settings put global ble_scan_always_enabled 1 && settings put global bluetooth_disable_absolute_volume 0 && " +
-                "settings put secure vivo_spatializer_mode 1 && settings put system audio_preference_state true && settings put global is_a2dp_hd_codec_list_enable_for_bt 1 && " +
-                "dumpsys deviceidle whitelist -$pkg"
+        val netAndDnsCmds = listOfNotNull(
+            buildRestoreSettingCmd("global", "wifi_scan_always_enabled", snapshot.wifiScanAlwaysEnabled),
+            buildRestoreSettingCmd("global", "wifi_power_save", snapshot.wifiPowerSave),
+            buildRestoreSettingCmd("global", "private_dns_mode", snapshot.privateDnsMode),
+            buildRestoreSettingCmd("global", "private_dns_specifier", snapshot.privateDnsSpecifier)
         )
+        if (netAndDnsCmds.isNotEmpty()) {
+            steps += CommandStep(
+                "Restore saved WiFi scan, power save & Private DNS",
+                netAndDnsCmds.joinToString(" && ")
+            )
+        }
+
+        val audioBtAndDozeCmds = mutableListOf<String>()
+        buildRestoreSettingCmd("global", "heads_up_notifications_enabled", snapshot.headsUpNotificationsEnabled)?.let { audioBtAndDozeCmds += it }
+        buildRestoreSettingCmd("global", "ble_scan_always_enabled", snapshot.bleScanAlwaysEnabled)?.let { audioBtAndDozeCmds += it }
+        buildRestoreSettingCmd("global", "bluetooth_disable_absolute_volume", snapshot.bluetoothDisableAbsoluteVolume)?.let { audioBtAndDozeCmds += it }
+        buildRestoreSettingCmd("secure", "vivo_spatializer_mode", snapshot.vivoSpatializerMode)?.let { audioBtAndDozeCmds += it }
+        buildRestoreSettingCmd("system", "audio_preference_state", snapshot.audioPreferenceState)?.let { audioBtAndDozeCmds += it }
+        buildRestoreSettingCmd("global", "is_a2dp_hd_codec_list_enable_for_bt", snapshot.a2dpHdCodecEnable)?.let { audioBtAndDozeCmds += it }
+        buildRestoreSettingCmd("global", "cached_apps_freezer", snapshot.cachedAppsFreezer)?.let { audioBtAndDozeCmds += it }
+        buildRestoreSettingCmd("global", "restricted_networking_mode", snapshot.restrictedNetworkingMode)?.let { audioBtAndDozeCmds += it }
+        if (snapshot.wasDeviceIdleWhitelisted == false) {
+            audioBtAndDozeCmds += "dumpsys deviceidle whitelist -$pkg"
+        }
+        snapshot.standbyBucket?.takeIf { it.isNotBlank() && it != BoostSnapshot.UNSET }?.let { bucket ->
+            audioBtAndDozeCmds += "am set-standby-bucket $pkg $bucket"
+        }
+        if (audioBtAndDozeCmds.isNotEmpty()) {
+            steps += CommandStep(
+                "Restore saved notifications, BLE/audio, freezer & Doze state",
+                audioBtAndDozeCmds.joinToString(" && ")
+            )
+        }
+
+        val sfCmds = listOfNotNull(
+            buildRestorePropCmd("debug.sf.latch_unsignaled", snapshot.debugSfLatchUnsignaled),
+            buildRestorePropCmd("debug.sf.hw", snapshot.debugSfHw),
+            buildRestorePropCmd("debug.enabletr", snapshot.debugEnabletr)
+        )
+        if (sfCmds.isNotEmpty()) {
+            steps += CommandStep(
+                "Restore saved SurfaceFlinger properties",
+                sfCmds.joinToString(" && ")
+            )
+        }
 
         return steps
     }
@@ -256,33 +354,119 @@ object CommandScripts {
         )
     }
 
-    fun buildRadioOffOffSteps(restoreWifi: Boolean = true): List<CommandStep> {
-        val wifiRestoreStep = if (restoreWifi) {
-            CommandStep(
-                "Restore WiFi & background scan",
-                "svc wifi enable && settings put global wifi_on 1 && settings put global wifi_scan_always_enabled 1"
-            )
-        } else {
-            CommandStep(
-                "Restore WiFi background scan",
-                "settings put global wifi_scan_always_enabled 1"
+    fun buildRadioOffOffSteps(snapshot: RadioSnapshot = RadioSnapshot()): List<CommandStep> {
+        val steps = mutableListOf<CommandStep>()
+
+        val wifiCmds = mutableListOf<String>()
+        if (snapshot.wifiOn == true && !snapshot.wifiWasPreserved) {
+            wifiCmds += "svc wifi enable"
+            wifiCmds += "settings put global wifi_on 1"
+        }
+        buildRestoreSettingCmd("global", "wifi_scan_always_enabled", snapshot.wifiScanAlwaysEnabled)?.let { wifiCmds += it }
+        buildRestoreSettingCmd("global", "wifi_wakeup_enabled", snapshot.wifiWakeupEnabled)?.let { wifiCmds += it }
+        if (wifiCmds.isNotEmpty()) {
+            steps += CommandStep(
+                "Restore saved WiFi state & background scan",
+                wifiCmds.joinToString(" && ")
             )
         }
-        return listOf(
-            wifiRestoreStep,
-            CommandStep(
-                "Restore Bluetooth & BLE scan",
-                "svc bluetooth enable && settings put global bluetooth_on 1 && settings put global ble_scan_always_enabled 1"
-            ),
-            CommandStep(
-                "Restore NFC & GPS high-accuracy mode",
-                "svc nfc enable && settings put secure location_mode 3 && settings put global location_global_kill_switch 0"
-            ),
-            CommandStep(
-                "Restore automatic mobile network mode & WiFi wakeup",
-                "settings put global preferred_network_mode 9 && settings put global wifi_wakeup_enabled 1"
+
+        val btCmds = mutableListOf<String>()
+        if (snapshot.bluetoothOn == true && !snapshot.btWasKeptOn) {
+            btCmds += "svc bluetooth enable"
+            btCmds += "settings put global bluetooth_on 1"
+        }
+        buildRestoreSettingCmd("global", "ble_scan_always_enabled", snapshot.bleScanAlwaysEnabled)?.let { btCmds += it }
+        buildRestoreSettingCmd("global", "bluetooth_disable_absolute_volume", snapshot.bluetoothDisableAbsoluteVolume)?.let { btCmds += it }
+        if (btCmds.isNotEmpty()) {
+            steps += CommandStep(
+                "Restore saved Bluetooth & BLE scan",
+                btCmds.joinToString(" && ")
             )
-        )
+        }
+
+        val nfcLocCmds = mutableListOf<String>()
+        if (snapshot.nfcOn == true) {
+            nfcLocCmds += "svc nfc enable"
+        }
+        buildRestoreSettingCmd("secure", "location_mode", snapshot.locationMode)?.let { nfcLocCmds += it }
+        buildRestoreSettingCmd("global", "location_global_kill_switch", snapshot.locationGlobalKillSwitch)?.let { nfcLocCmds += it }
+        if (nfcLocCmds.isNotEmpty()) {
+            steps += CommandStep(
+                "Restore saved NFC & Location mode",
+                nfcLocCmds.joinToString(" && ")
+            )
+        }
+
+        val mobileCmds = mutableListOf<String>()
+        if (snapshot.mobileDataOn == false) {
+            mobileCmds += "svc data disable"
+            mobileCmds += "settings put global mobile_data 0"
+        }
+        buildRestoreSettingCmd("global", "preferred_network_mode", snapshot.preferredNetworkMode)?.let { mobileCmds += it }
+        buildRestoreSettingCmd("global", "cds_mode", snapshot.cdsMode)?.let { mobileCmds += it }
+        buildRestoreSettingCmd("global", "always_on_vpn_lockdown", snapshot.alwaysOnVpnLockdown)?.let { mobileCmds += it }
+        buildRestoreSettingCmd("global", "wifi_p2p_pending_factory_reset", snapshot.wifiP2pPendingFactoryReset)?.let { mobileCmds += it }
+        if (mobileCmds.isNotEmpty()) {
+            steps += CommandStep(
+                "Restore saved mobile data & network settings",
+                mobileCmds.joinToString(" && ")
+            )
+        }
+
+        return steps
+    }
+
+    fun parseSettingValue(result: ShellResult): String? {
+        if (!result.isSuccess) return null
+        val trimmed = result.stdout.trim()
+        if (trimmed.isEmpty()) return null
+        return if (trimmed == "null") BoostSnapshot.UNSET else trimmed
+    }
+
+    fun parsePropValue(result: ShellResult): String? {
+        if (!result.isSuccess) return null
+        val trimmed = result.stdout.trim()
+        return if (trimmed.isEmpty()) BoostSnapshot.UNSET else trimmed
+    }
+
+    fun parseNfcEnabled(dumpsysOutput: String): Boolean? {
+        val mState = Regex("""mState\s*=\s*([a-zA-Z_]+)""", RegexOption.IGNORE_CASE)
+            .find(dumpsysOutput)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.lowercase()
+        return when (mState) {
+            "on", "turning_on" -> true
+            "off", "turning_off" -> false
+            else -> null
+        }
+    }
+
+    fun parseDeviceIdleWhitelisted(whitelistOutput: String, packageName: String): Boolean? {
+        if (whitelistOutput.isBlank()) return null
+        return whitelistOutput.lines().any { line ->
+            val parts = line.split(',')
+            parts.size >= 2 && parts[1].trim() == packageName
+        }
+    }
+
+    fun parseStandbyBucketName(rawOutput: String): String? {
+        val code = rawOutput.trim().toIntOrNull() ?: return null
+        return when (code) {
+            10 -> "active"
+            20 -> "working_set"
+            30 -> "frequent"
+            40 -> "rare"
+            45 -> "restricted"
+            else -> null
+        }
+    }
+
+    fun parseSysctlValue(result: ShellResult): String? {
+        if (!result.isSuccess) return null
+        val trimmed = result.stdout.trim()
+        return trimmed.takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }
     }
 
     fun buildLaunchGameCommand(config: BoostConfig): String {
