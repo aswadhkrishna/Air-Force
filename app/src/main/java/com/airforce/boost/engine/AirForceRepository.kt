@@ -519,7 +519,7 @@ class AirForceRepository(
     }
 
     suspend fun resetJankCounter() {
-        val pkg = CommandScripts.sanitizeIdentifier(_config.value.targetPackage, "com.krafton.bgmilite")
+        val pkg = CommandScripts.sanitizeIdentifier(config.value.targetPackage, "com.krafton.bgmilite")
         val qPkg = CommandScripts.shellQuote(pkg)
         val now = timeFormat.format(Date())
         val res = executor.exec("dumpsys gfxinfo $qPkg reset", logTag = "DIAG")
@@ -544,7 +544,7 @@ class AirForceRepository(
     }
 
     suspend fun refreshTelemetrySnapshot(includeHeavy: Boolean = true): TelemetrySnapshot {
-        val pkg = CommandScripts.sanitizeIdentifier(_config.value.targetPackage, "com.krafton.bgmilite")
+        val pkg = CommandScripts.sanitizeIdentifier(config.value.targetPackage, "com.krafton.bgmilite")
         val qPkg = CommandScripts.shellQuote(pkg)
         val now = timeFormat.format(Date())
         val prev = _telemetry.value
@@ -728,7 +728,7 @@ class AirForceRepository(
     }
 
     fun stopDiagnosticWatchAndAnalyze(fromService: Boolean = false) {
-        val wasWatching = _isWatching.getAndSet(false)
+        val wasWatching = _isWatching.compareAndSet(expect = true, update = false)
         watchJob?.cancel()
         watchJob = null
         if (!fromService) {
