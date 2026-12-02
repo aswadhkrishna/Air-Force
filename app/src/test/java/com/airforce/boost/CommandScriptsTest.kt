@@ -40,17 +40,76 @@ class CommandScriptsTest {
 
         assertTrue(allCmds.contains("settings put global low_power 0"))
         assertTrue(allCmds.contains("peak_refresh_rate 60.0"))
-        assertTrue(allCmds.contains("cmd game set --downscale 0.65 --fps 60 com.krafton.bgmilite"))
+        assertTrue(allCmds.contains("cmd game set --downscale 0.65 --fps 60 'com.krafton.bgmilite'"))
         assertTrue(allCmds.contains("one.one.one.one"))
         assertTrue(allCmds.contains("heads_up_notifications_enabled 0"))
-        assertTrue(allCmds.contains("dumpsys deviceidle whitelist +com.krafton.bgmilite"))
+        assertTrue(allCmds.contains("dumpsys deviceidle whitelist '+com.krafton.bgmilite'"))
         assertTrue(allCmds.contains("pm trim-caches 512M"))
         assertFalse(allCmds.contains("auto_time"))
+        assertFalse(allCmds.contains("assistant"))
+        assertFalse(allCmds.contains("com.android.sync"))
         assertFalse(allCmds.contains("drop_caches"))
 
         val stepsRoot = CommandScripts.buildBoostOnSteps(cfg, isRoot = true)
         val rootCmds = stepsRoot.joinToString("\n") { it.command }
         assertTrue(rootCmds.contains("drop_caches"))
+    }
+
+    @Test
+    fun shellQuoting_protectsDollarSignAndSingleQuotes() {
+        assertEquals("'com.example.App\$Inner'", CommandScripts.shellQuote("com.example.App\$Inner"))
+        assertEquals("'it'\\''s'", CommandScripts.shellQuote("it's"))
+
+        val launchCmd = CommandScripts.buildLaunchGameCommand(
+            BoostConfig(
+                targetPackage = "com.example.game",
+                targetActivity = "com.example.game.MainActivity\$Inner"
+            )
+        )
+        assertTrue(launchCmd.contains("'com.example.game/com.example.game.MainActivity\$Inner'"))
+        assertTrue(launchCmd.contains("monkey -p 'com.example.game'"))
+    }
+
+    @Test
+    fun commandSteps_neverChainUnrelatedCommandsWithSemicolon() {
+        val cfg = BoostConfig()
+        val steps = CommandScripts.buildBoostOnSteps(cfg, isRoot = true) +
+            CommandScripts.buildBoostOffSteps(cfg, isRoot = true, snapshot = BoostSnapshot(targetPackage = cfg.targetPackage)) +
+            CommandScripts.buildRadioOffOnSteps(btConnected = false) +
+            CommandScripts.buildRadioOffOffSteps(RadioSnapshot(wifiOn = true, bluetoothOn = true, nfcOn = true))
+
+        assertTrue(steps.isNotEmpty())
+        steps.forEach { step ->
+            assertFalse("Step '${step.label}' must not chain with ';': ${step.command}", step.command.contains(";"))
+        }
+    }
+
+    @Test
+    fun privilegeState_isRootBackendOnlyTrueWhenActiveBackendIsRoot() {
+        val adbWithRootAvailable = PrivilegeState(
+            adbConnected = true,
+            adbUid = 2000,
+            rootAvailable = true,
+            preferredMode = ExecutionMode.AUTO
+        )
+        assertEquals(ExecutionBackend.ADB, adbWithRootAvailable.activeBackend)
+        assertFalse(adbWithRootAvailable.isRootBackend)
+
+        val shizukuWithRootAvailable = PrivilegeState(
+            shizukuServiceBound = true,
+            rootAvailable = true,
+            preferredMode = ExecutionMode.AUTO
+        )
+        assertEquals(ExecutionBackend.SHIZUKU, shizukuWithRootAvailable.activeBackend)
+        assertFalse(shizukuWithRootAvailable.isRootBackend)
+
+        val rootActive = PrivilegeState(
+            adbConnected = true,
+            rootAvailable = true,
+            preferredMode = ExecutionMode.ROOT
+        )
+        assertEquals(ExecutionBackend.ROOT, rootActive.activeBackend)
+        assertTrue(rootActive.isRootBackend)
     }
 
     @Test
@@ -96,18 +155,18 @@ class CommandScriptsTest {
         val cmds = CommandScripts.buildBoostOffSteps(cfg, isRoot = true, snapshot = snapshot)
             .joinToString("\n") { it.command }
 
-        assertTrue(cmds.contains("peak_refresh_rate 120.0"))
-        assertTrue(cmds.contains("min_refresh_rate 30.0"))
-        assertTrue(cmds.contains("cmd game mode performance com.pubg.imobile"))
-        assertTrue(cmds.contains("tap_duration_threshold 100"))
-        assertTrue(cmds.contains("touch_blocking_period 250"))
-        assertTrue(cmds.contains("private_dns_mode hostname"))
-        assertTrue(cmds.contains("private_dns_specifier dns.google"))
-        assertTrue(cmds.contains("mute_streams_affected 46"))
-        assertTrue(cmds.contains("dtmf_tone 0"))
-        assertTrue(cmds.contains("vibrate_on_touch 0"))
-        assertTrue(cmds.contains("dumpsys deviceidle whitelist -com.pubg.imobile"))
-        assertTrue(cmds.contains("am set-standby-bucket com.pubg.imobile working_set"))
+        assertTrue(cmds.contains("peak_refresh_rate '120.0'"))
+        assertTrue(cmds.contains("min_refresh_rate '30.0'"))
+        assertTrue(cmds.contains("cmd game mode 'performance' 'com.pubg.imobile'"))
+        assertTrue(cmds.contains("tap_duration_threshold '100'"))
+        assertTrue(cmds.contains("touch_blocking_period '250'"))
+        assertTrue(cmds.contains("private_dns_mode 'hostname'"))
+        assertTrue(cmds.contains("private_dns_specifier 'dns.google'"))
+        assertTrue(cmds.contains("mute_streams_affected '46'"))
+        assertTrue(cmds.contains("dtmf_tone '0'"))
+        assertTrue(cmds.contains("vibrate_on_touch '0'"))
+        assertTrue(cmds.contains("dumpsys deviceidle whitelist '-com.pubg.imobile'"))
+        assertTrue(cmds.contains("am set-standby-bucket 'com.pubg.imobile' 'working_set'"))
         assertTrue(cmds.contains("echo 100 > /proc/sys/vm/swappiness"))
         assertTrue(cmds.contains("echo 16384 > /proc/sys/vm/min_free_kbytes"))
     }
@@ -146,8 +205,8 @@ class CommandScriptsTest {
         assertFalse(cmdsOff.contains("svc wifi enable"))
         assertFalse(cmdsOff.contains("svc bluetooth enable"))
         assertFalse(cmdsOff.contains("svc nfc enable"))
-        assertFalse(cmdsOff.contains("location_mode 3"))
-        assertTrue(cmdsOff.contains("location_mode 0"))
+        assertFalse(cmdsOff.contains("location_mode '3'"))
+        assertTrue(cmdsOff.contains("location_mode '0'"))
 
         val snapshotAllOn = RadioSnapshot(
             mobileDataOn = false,
@@ -163,7 +222,7 @@ class CommandScriptsTest {
         assertTrue(cmdsOn.contains("svc bluetooth enable"))
         assertTrue(cmdsOn.contains("svc nfc enable"))
         assertTrue(cmdsOn.contains("svc data disable"))
-        assertTrue(cmdsOn.contains("location_mode 1"))
+        assertTrue(cmdsOn.contains("location_mode '1'"))
     }
 
     @Test

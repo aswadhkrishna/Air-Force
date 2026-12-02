@@ -61,6 +61,9 @@ data class PrivilegeState(
 
     val isPrivileged: Boolean
         get() = activeBackend != ExecutionBackend.LOCAL
+
+    val isRootBackend: Boolean
+        get() = activeBackend == ExecutionBackend.ROOT
 }
 
 data class OperationStatus(
@@ -133,7 +136,6 @@ data class BoostSnapshot(
     val debugSfLatchUnsignaled: String? = null,
     val debugSfHw: String? = null,
     val debugEnabletr: String? = null,
-    val assistant: String? = null,
     val muteStreamsAffected: String? = null,
     val soundEffectsEnabled: String? = null,
     val dtmfTone: String? = null,

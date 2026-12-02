@@ -213,7 +213,7 @@ class AirForceRepository(
         _isBusy.value = true
         try {
             val priv = executor.privilegeState.value
-            val isRoot = priv.activeBackend == ExecutionBackend.ROOT || priv.rootAvailable
+            val isRoot = priv.isRootBackend
             val cfg = _config.value
             val now = timeFormat.format(Date())
             executor.log("BOOST", LogLevel.INFO, "Activating Air-Force Pro Gaming Suite (${priv.activeBackend.label})...")
@@ -311,7 +311,7 @@ class AirForceRepository(
         _isBusy.value = true
         try {
             val priv = executor.privilegeState.value
-            val isRoot = priv.activeBackend == ExecutionBackend.ROOT || priv.rootAvailable
+            val isRoot = priv.isRootBackend
             val cfg = _config.value
             val now = timeFormat.format(Date())
             executor.log("COOL-DOWN", LogLevel.INFO, "Restoring saved settings & triggering rapid thermal cool-down...")
@@ -506,8 +506,9 @@ class AirForceRepository(
 
     suspend fun resetJankCounter() {
         val pkg = CommandScripts.sanitizeIdentifier(_config.value.targetPackage, "com.krafton.bgmilite")
+        val qPkg = CommandScripts.shellQuote(pkg)
         val now = timeFormat.format(Date())
-        val res = executor.exec("dumpsys gfxinfo $pkg reset", logTag = "DIAG")
+        val res = executor.exec("dumpsys gfxinfo $qPkg reset", logTag = "DIAG")
         if (res.isSuccess) {
             executor.log("DIAG", LogLevel.SUCCESS, "Jank counter reset for $pkg")
             _operationStatus.value = OperationStatus(
@@ -530,6 +531,7 @@ class AirForceRepository(
 
     suspend fun refreshTelemetrySnapshot(): TelemetrySnapshot {
         val pkg = CommandScripts.sanitizeIdentifier(_config.value.targetPackage, "com.krafton.bgmilite")
+        val qPkg = CommandScripts.shellQuote(pkg)
         val now = timeFormat.format(Date())
         val probeErrors = mutableListOf<String>()
 
@@ -545,9 +547,9 @@ class AirForceRepository(
         val thermalOut = probeRequired("thermalservice", "dumpsys thermalservice").stdout
         val batteryOut = probeRequired("battery", "dumpsys battery").stdout
         val meminfoOut = probeRequired("meminfo", "cat /proc/meminfo").stdout
-        val gameMemOut = probeRequired("game meminfo", "dumpsys meminfo $pkg").stdout
-        val gameModeOut = probeRequired("game mode", "cmd game list-modes $pkg").stdout
-        val gfxOut = probeRequired("gfxinfo", "dumpsys gfxinfo $pkg").stdout
+        val gameMemOut = probeRequired("game meminfo", "dumpsys meminfo $qPkg").stdout
+        val gameModeOut = probeRequired("game mode", "cmd game list-modes $qPkg").stdout
+        val gfxOut = probeRequired("gfxinfo", "dumpsys gfxinfo $qPkg").stdout
         val freqsOut = probeRequired("cpu freqs", "cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq").stdout
         val maxFreqOut = executor.exec("cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq").stdout
         val gpuLoadOut = executor.exec("cat /sys/class/devfreq/13000000.mali/load 2>/dev/null || cat /sys/kernel/gpu/gpu_busy 2>/dev/null").stdout
@@ -686,11 +688,12 @@ class AirForceRepository(
 
     private suspend fun captureBoostSnapshot(cfg: BoostConfig, isRoot: Boolean): BoostSnapshot {
         val pkg = CommandScripts.sanitizeIdentifier(cfg.targetPackage, "com.krafton.bgmilite")
+        val qPkg = CommandScripts.shellQuote(pkg)
         val lowPower = readSetting("global", "low_power")
         val peakHz = if (cfg.lockRefreshRate) readSetting("system", "peak_refresh_rate") else null
         val minHz = if (cfg.lockRefreshRate) readSetting("system", "min_refresh_rate") else null
         val gameMode = if (cfg.gameModeDownscale) {
-            val res = executor.exec("cmd game list-modes $pkg")
+            val res = executor.exec("cmd game list-modes $qPkg")
             if (res.isSuccess) CommandScripts.parseGameMode(res.stdout).takeIf { it != "unknown" } else null
         } else null
         val winAnim = if (cfg.zeroLatencyTouch) readSetting("global", "window_animation_scale") else null
@@ -713,13 +716,12 @@ class AirForceRepository(
             if (res.isSuccess) CommandScripts.parseDeviceIdleWhitelisted(res.stdout, pkg) else null
         } else null
         val standbyBucket = if (cfg.dozeWhitelist) {
-            val res = executor.exec("am get-standby-bucket $pkg")
+            val res = executor.exec("am get-standby-bucket $qPkg")
             if (res.isSuccess) CommandScripts.parseStandbyBucketName(res.stdout) else null
         } else null
         val sfLatch = if (cfg.surfaceFlingerTweaks) readProp("debug.sf.latch_unsignaled") else null
         val sfHw = if (cfg.surfaceFlingerTweaks) readProp("debug.sf.hw") else null
         val sfEnableTr = if (cfg.surfaceFlingerTweaks) readProp("debug.enabletr") else null
-        val assistant = if (cfg.freezeCpuHogs) readSetting("secure", "assistant") else null
         val muteStreams = if (cfg.audioHalFix) readSetting("system", "mute_streams_affected") else null
         val soundEffects = if (cfg.audioHalFix) readSetting("system", "sound_effects_enabled") else null
         val dtmf = if (cfg.audioHalFix) readSetting("system", "dtmf_tone") else null
@@ -757,7 +759,6 @@ class AirForceRepository(
             debugSfLatchUnsignaled = sfLatch,
             debugSfHw = sfHw,
             debugEnabletr = sfEnableTr,
-            assistant = assistant,
             muteStreamsAffected = muteStreams,
             soundEffectsEnabled = soundEffects,
             dtmfTone = dtmf,
@@ -851,7 +852,6 @@ class AirForceRepository(
             p.putOrRemove(Keys.SNAP_BOOST_SF_LATCH, s.debugSfLatchUnsignaled)
             p.putOrRemove(Keys.SNAP_BOOST_SF_HW, s.debugSfHw)
             p.putOrRemove(Keys.SNAP_BOOST_SF_TR, s.debugEnabletr)
-            p.putOrRemove(Keys.SNAP_BOOST_ASSISTANT, s.assistant)
             p.putOrRemove(Keys.SNAP_BOOST_MUTE_STREAMS, s.muteStreamsAffected)
             p.putOrRemove(Keys.SNAP_BOOST_SOUND_FX, s.soundEffectsEnabled)
             p.putOrRemove(Keys.SNAP_BOOST_DTMF, s.dtmfTone)
@@ -891,7 +891,6 @@ class AirForceRepository(
         debugSfLatchUnsignaled = p[Keys.SNAP_BOOST_SF_LATCH],
         debugSfHw = p[Keys.SNAP_BOOST_SF_HW],
         debugEnabletr = p[Keys.SNAP_BOOST_SF_TR],
-        assistant = p[Keys.SNAP_BOOST_ASSISTANT],
         muteStreamsAffected = p[Keys.SNAP_BOOST_MUTE_STREAMS],
         soundEffectsEnabled = p[Keys.SNAP_BOOST_SOUND_FX],
         dtmfTone = p[Keys.SNAP_BOOST_DTMF],
@@ -915,7 +914,7 @@ class AirForceRepository(
                 Keys.SNAP_BOOST_BLE_SCAN, Keys.SNAP_BOOST_ABS_VOL, Keys.SNAP_BOOST_VIVO_SPAT,
                 Keys.SNAP_BOOST_AUDIO_PREF, Keys.SNAP_BOOST_A2DP_HD, Keys.SNAP_BOOST_STANDBY_BUCKET,
                 Keys.SNAP_BOOST_SF_LATCH, Keys.SNAP_BOOST_SF_HW, Keys.SNAP_BOOST_SF_TR,
-                Keys.SNAP_BOOST_ASSISTANT, Keys.SNAP_BOOST_MUTE_STREAMS, Keys.SNAP_BOOST_SOUND_FX,
+                Keys.SNAP_BOOST_MUTE_STREAMS, Keys.SNAP_BOOST_SOUND_FX,
                 Keys.SNAP_BOOST_DTMF, Keys.SNAP_BOOST_LOCK_SOUND, Keys.SNAP_BOOST_HAPTIC,
                 Keys.SNAP_BOOST_VIBRATE_TOUCH, Keys.SNAP_BOOST_FREEZER, Keys.SNAP_BOOST_RESTRICTED_NET,
                 Keys.SNAP_BOOST_VM_SWAPPINESS, Keys.SNAP_BOOST_VM_MIN_FREE
@@ -1027,7 +1026,6 @@ class AirForceRepository(
         val SNAP_BOOST_SF_LATCH = stringPreferencesKey("snap_boost_sf_latch")
         val SNAP_BOOST_SF_HW = stringPreferencesKey("snap_boost_sf_hw")
         val SNAP_BOOST_SF_TR = stringPreferencesKey("snap_boost_sf_tr")
-        val SNAP_BOOST_ASSISTANT = stringPreferencesKey("snap_boost_assistant")
         val SNAP_BOOST_MUTE_STREAMS = stringPreferencesKey("snap_boost_mute_streams")
         val SNAP_BOOST_SOUND_FX = stringPreferencesKey("snap_boost_sound_fx")
         val SNAP_BOOST_DTMF = stringPreferencesKey("snap_boost_dtmf")
