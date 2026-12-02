@@ -453,4 +453,106 @@ class CommandScriptsTest {
         assertEquals(ExecutionBackend.LOCAL, adbDisconnectedExplicit.activeBackend)
         assertFalse(adbDisconnectedExplicit.isPrivileged)
     }
+
+    @Test
+    fun isRootGating_excludesRootVmStepsWhenNotRoot() {
+        val cfg = BoostConfig(rootVmTweaks = true)
+        val nonRootBoostCmds = CommandScripts.buildBoostOnSteps(cfg, isRoot = false)
+            .joinToString("\n") { it.command }
+        assertFalse(nonRootBoostCmds.contains("/proc/sys/vm/"))
+        assertFalse(nonRootBoostCmds.contains("swappiness"))
+        assertFalse(nonRootBoostCmds.contains("min_free_kbytes"))
+
+        val snapshotWithVm = BoostSnapshot(
+            targetPackage = cfg.targetPackage,
+            vmSwappiness = "60",
+            vmMinFreeKbytes = "16384"
+        )
+        val nonRootRestoreCmds = CommandScripts.buildBoostOffSteps(cfg, isRoot = false, snapshot = snapshotWithVm)
+            .joinToString("\n") { it.command }
+        assertFalse(nonRootRestoreCmds.contains("/proc/sys/vm/"))
+
+        val rootRestoreCmds = CommandScripts.buildBoostOffSteps(cfg, isRoot = true, snapshot = snapshotWithVm)
+            .joinToString("\n") { it.command }
+        assertTrue(rootRestoreCmds.contains("echo 60 > /proc/sys/vm/swappiness"))
+        assertTrue(rootRestoreCmds.contains("echo 16384 > /proc/sys/vm/min_free_kbytes"))
+    }
+
+    @Test
+    fun shellQuoting_escapesCommandSubstitutionAndEmptyStrings() {
+        assertEquals("''", CommandScripts.shellQuote(""))
+        assertEquals("'\$(id); `rm`'", CommandScripts.shellQuote("\$(id); `rm`"))
+    }
+
+    @Test
+    fun parseCpuFreqs_checksNinetyPercentBoundaryAndMissingCpuinfoMax() {
+        // Exactly 90% of 2400000 = 2160000 -> NOT throttled (strictly `< 90%`)
+        val (_, _, atBoundary) = CommandScripts.parseCpuFreqs(
+            curFreqsRaw = "1200000",
+            scalingMaxRaw = "2160000",
+            cpuinfoMaxRaw = "2400000"
+        )
+        assertFalse(atBoundary)
+
+        // Just below 90% -> throttled
+        val (_, _, belowBoundary) = CommandScripts.parseCpuFreqs(
+            curFreqsRaw = "1200000",
+            scalingMaxRaw = "2159999",
+            cpuinfoMaxRaw = "2400000"
+        )
+        assertTrue(belowBoundary)
+
+        // Missing cpuinfo_max_freq -> never falsely flagged as throttled
+        val (_, maxFromScaling, missingCpuinfo) = CommandScripts.parseCpuFreqs(
+            curFreqsRaw = "300000",
+            scalingMaxRaw = "1800000",
+            cpuinfoMaxRaw = ""
+        )
+        assertEquals(1800000L, maxFromScaling)
+        assertFalse(missingCpuinfo)
+    }
+
+    @Test
+    fun parseThermalTemperature_prefersMTypeOverNameAndStopsAtCachedSection() {
+        val sample = """
+            Current temperatures from HAL:
+            Temperature{mValue=49.5, mType=0, mName=xo-therm-adc, mStatus=0}
+            Temperature{mValue=39.1, mType=3, mName=cpu-therm, mStatus=0}
+            Cached temperatures:
+            Temperature{mValue=99.0, mType=0, mName=cpu-cached, mStatus=0}
+        """.trimIndent()
+
+        // mType=0 (CPU) must win even though mName says xo-therm-adc; cached 99.0 must be ignored
+        assertEquals(49.5f, CommandScripts.parseThermalTemperature(sample, ThermalSensorType.CPU)!!, 0.01f)
+        // mType=3 (SKIN) must win even though mName says cpu-therm
+        assertEquals(39.1f, CommandScripts.parseThermalTemperature(sample, ThermalSensorType.SKIN)!!, 0.01f)
+    }
+
+    @Test
+    fun parseGameMode_handlesAllStandardModesAndBlankInput() {
+        assertEquals("standard", CommandScripts.parseGameMode("current mode: standard, available game modes: [standard]"))
+        assertEquals("performance", CommandScripts.parseGameMode("com.pubg.imobile current mode: performance\r\n"))
+        assertEquals("battery", CommandScripts.parseGameMode("current mode: battery"))
+        assertEquals("unknown", CommandScripts.parseGameMode(""))
+    }
+
+    @Test
+    fun parseGfxInfo_handlesPartialZeroAndBlankInputs() {
+        val (total, janky, slow) = CommandScripts.parseGfxInfo(
+            """
+            Total frames rendered: 450
+            Janky frames: 0 (0.00%)
+            """.trimIndent()
+        )
+        assertEquals(450, total)
+        assertEquals(0, janky)
+        assertNull(slow.first)
+        assertNull(slow.second)
+
+        val (blankTotal, blankJanky, blankSlow) = CommandScripts.parseGfxInfo("")
+        assertNull(blankTotal)
+        assertNull(blankJanky)
+        assertNull(blankSlow.first)
+        assertNull(blankSlow.second)
+    }
 }

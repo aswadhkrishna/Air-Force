@@ -25,9 +25,9 @@ android {
         getByName("debug") {
             if (ciKeystore.exists()) {
                 storeFile = ciKeystore
-                storePassword = "android"
-                keyAlias = "androiddebugkey"
-                keyPassword = "android"
+                storePassword = System.getenv("DEBUG_KEYSTORE_PASSWORD")?.ifBlank { null } ?: "android"
+                keyAlias = System.getenv("DEBUG_KEY_ALIAS")?.ifBlank { null } ?: "androiddebugkey"
+                keyPassword = System.getenv("DEBUG_KEY_PASSWORD")?.ifBlank { null } ?: "android"
             }
         }
     }
