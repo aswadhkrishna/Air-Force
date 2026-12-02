@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.airforce.boost.model.BtConnectionDetection
 import com.airforce.boost.ui.AirForceViewModel
 import com.airforce.boost.ui.components.MetricTile
 import com.airforce.boost.ui.components.OperationStatusBanner
@@ -208,20 +209,24 @@ fun RadioOffScreen(viewModel: AirForceViewModel) {
                     subtitle = "Auto-detects connected A2DP / HFP gaming headsets before toggling Bluetooth"
                 )
                 Spacer(modifier = Modifier.height(10.dp))
-                RadioRuleRow("Mobile Data", "Explicitly kept ON (svc data enable)")
+                RadioRuleRow("Mobile Data", "Kept ON if already enabled (skipped when originally OFF)")
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
-                RadioRuleRow("WiFi & P2P Scan", "Disabled to stop 2.4GHz/5GHz antenna contention")
+                RadioRuleRow("WiFi Background Scan", "Disabled to reduce 2.4GHz/5GHz antenna contention")
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
                 RadioRuleRow(
                     "Bluetooth Headset",
-                    if (radioStatus.btConnected) {
-                        "Connected (${radioStatus.btDeviceName ?: "Audio Device"}) — kept ON, BLE scan killed"
-                    } else {
-                        "No device connected — auto-disabled when RadioOff activates"
+                    when (radioStatus.btDetection) {
+                        BtConnectionDetection.CONNECTED ->
+                            "Connected (${radioStatus.btDeviceName ?: "Audio Device"}) — kept ON, BLE scan killed"
+                        BtConnectionDetection.DISCONNECTED ->
+                            if (radioStatus.bluetoothOn) "Clearly disconnected — auto-disabled when RadioOff activates"
+                            else "Already OFF"
+                        BtConnectionDetection.UNCERTAIN ->
+                            "Connection state uncertain — Bluetooth left untouched for safety"
                     }
                 )
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
-                RadioRuleRow("Tower Lock & NFC", "Disables NFC, GPS polling, and cell tower rescanning")
+                RadioRuleRow("NFC & GPS", "Disables NFC and location background scanning")
             }
         }
     }

@@ -3,6 +3,7 @@ package com.airforce.boost
 import com.airforce.boost.engine.CommandScripts
 import com.airforce.boost.model.BoostConfig
 import com.airforce.boost.model.BoostSnapshot
+import com.airforce.boost.model.BtConnectionDetection
 import com.airforce.boost.model.CpuHogProcess
 import com.airforce.boost.model.ExecutionBackend
 import com.airforce.boost.model.ExecutionMode
@@ -28,20 +29,28 @@ class CommandScriptsTest {
     }
 
     @Test
-    fun buildBoostOnSteps_containsExpectedCoreTweaks() {
+    fun buildBoostOnSteps_containsExpectedCoreTweaksAndSafeDefaults() {
         val cfg = BoostConfig(
             targetPackage = "com.krafton.bgmilite",
             refreshRateHz = 60f,
             downscaleFactor = 0.65f,
             targetFps = 60
         )
+        assertFalse(cfg.cloudflarePrivateDns)
+        assertFalse(cfg.freezeCpuHogs)
+        assertFalse(cfg.autoRadioOffOnBoost)
+        assertFalse(cfg.rootVmTweaks)
+
         val stepsNonRoot = CommandScripts.buildBoostOnSteps(cfg, isRoot = false)
         val allCmds = stepsNonRoot.joinToString("\n") { it.command }
 
         assertTrue(allCmds.contains("settings put global low_power 0"))
         assertTrue(allCmds.contains("peak_refresh_rate 60.0"))
         assertTrue(allCmds.contains("cmd game set --downscale 0.65 --fps 60 'com.krafton.bgmilite'"))
-        assertTrue(allCmds.contains("one.one.one.one"))
+        assertFalse(allCmds.contains("one.one.one.one"))
+        assertFalse(allCmds.contains("am kill"))
+        assertFalse(allCmds.contains("debug.sf."))
+        assertFalse(allCmds.contains("debug.enabletr"))
         assertTrue(allCmds.contains("heads_up_notifications_enabled 0"))
         assertTrue(allCmds.contains("dumpsys deviceidle whitelist '+com.krafton.bgmilite'"))
         assertTrue(allCmds.contains("pm trim-caches 512M"))
@@ -49,10 +58,18 @@ class CommandScriptsTest {
         assertFalse(allCmds.contains("assistant"))
         assertFalse(allCmds.contains("com.android.sync"))
         assertFalse(allCmds.contains("drop_caches"))
+        assertFalse(allCmds.contains("min_free_kbytes"))
 
-        val stepsRoot = CommandScripts.buildBoostOnSteps(cfg, isRoot = true)
-        val rootCmds = stepsRoot.joinToString("\n") { it.command }
-        assertTrue(rootCmds.contains("drop_caches"))
+        val stepsOptInRoot = CommandScripts.buildBoostOnSteps(
+            cfg.copy(cloudflarePrivateDns = true, freezeCpuHogs = true, rootVmTweaks = true),
+            isRoot = true
+        )
+        val rootCmds = stepsOptInRoot.joinToString("\n") { it.command }
+        assertTrue(rootCmds.contains("one.one.one.one"))
+        assertTrue(rootCmds.contains("am kill 'com.google.android.youtube'"))
+        assertTrue(rootCmds.contains("/proc/sys/vm/min_free_kbytes"))
+        assertTrue(rootCmds.contains("/proc/sys/vm/swappiness"))
+        assertFalse(rootCmds.contains("drop_caches"))
     }
 
     @Test
@@ -226,12 +243,27 @@ class CommandScriptsTest {
     }
 
     @Test
-    fun buildRadioOffOnSteps_handlesBluetoothConnectedVsDisconnected() {
+    fun buildRadioOffOnSteps_handlesBluetoothConnectedDisconnectedUncertainAndMobileData() {
         val disconnectedSteps = CommandScripts.buildRadioOffOnSteps(btConnected = false)
             .joinToString("\n") { it.command }
         assertTrue(disconnectedSteps.contains("svc data enable"))
         assertTrue(disconnectedSteps.contains("svc wifi disable"))
         assertTrue(disconnectedSteps.contains("svc bluetooth disable"))
+        assertFalse(disconnectedSteps.contains("preferred_network_mode"))
+        assertFalse(disconnectedSteps.contains("cds_mode"))
+        assertFalse(disconnectedSteps.contains("always_on_vpn_lockdown"))
+        assertFalse(disconnectedSteps.contains("wifi_p2p_pending_factory_reset"))
+
+        val uncertainBtSteps = CommandScripts.buildRadioOffOnSteps(
+            btConnected = false,
+            mobileDataOn = false,
+            btDetection = BtConnectionDetection.UNCERTAIN,
+            bluetoothOn = true
+        ).joinToString("\n") { it.command }
+        assertFalse(uncertainBtSteps.contains("svc bluetooth disable"))
+        assertFalse(uncertainBtSteps.contains("svc data enable"))
+        assertFalse(uncertainBtSteps.contains("mobile_data 1"))
+        assertTrue(uncertainBtSteps.contains("ble_scan_always_enabled 0"))
 
         val connectedSteps = CommandScripts.buildRadioOffOnSteps(btConnected = true)
             .joinToString("\n") { it.command }
@@ -243,6 +275,30 @@ class CommandScriptsTest {
         assertFalse(preserveWifiSteps.contains("svc wifi disable"))
         assertFalse(preserveWifiSteps.contains("wifi_on 0"))
         assertTrue(preserveWifiSteps.contains("wifi_scan_always_enabled 0"))
+    }
+
+    @Test
+    fun detectBluetoothConnection_returnsUncertainWhenProbesFailOrBlank() {
+        assertEquals(
+            BtConnectionDetection.UNCERTAIN,
+            CommandScripts.detectBluetoothConnection("1", "", "AdapterProperties")
+        )
+        assertEquals(
+            BtConnectionDetection.UNCERTAIN,
+            CommandScripts.detectBluetoothConnection("1", "Devices: speaker", "")
+        )
+        assertEquals(
+            BtConnectionDetection.UNCERTAIN,
+            CommandScripts.detectBluetoothConnection("1", "Devices: speaker", "Permission Denial: dumpsys")
+        )
+        assertEquals(
+            BtConnectionDetection.CONNECTED,
+            CommandScripts.detectBluetoothConnection("1", "Devices: bt_a2dp", "state=connected")
+        )
+        assertEquals(
+            BtConnectionDetection.DISCONNECTED,
+            CommandScripts.detectBluetoothConnection("1", "Devices: speaker", "BluetoothManagerService enabled: true")
+        )
     }
 
     @Test

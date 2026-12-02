@@ -2,6 +2,7 @@ package com.airforce.boost.engine
 
 import com.airforce.boost.model.BoostConfig
 import com.airforce.boost.model.BoostSnapshot
+import com.airforce.boost.model.BtConnectionDetection
 import com.airforce.boost.model.CpuHogProcess
 import com.airforce.boost.model.DiagnosticFinding
 import com.airforce.boost.model.DiagnosticReport
@@ -89,6 +90,9 @@ object CommandScripts {
         if (config.networkDnsFix) {
             steps += CommandStep("Disable WiFi background scan", "settings put global wifi_scan_always_enabled 0")
             steps += CommandStep("Disable WiFi power save", "settings put global wifi_power_save 0")
+        }
+
+        if (config.cloudflarePrivateDns) {
             steps += CommandStep(
                 "Set 1.1.1.1 Cloudflare Private DNS",
                 "settings put global private_dns_specifier one.one.one.one && settings put global private_dns_mode hostname"
@@ -121,12 +125,6 @@ object CommandScripts {
             )
         }
 
-        if (config.surfaceFlingerTweaks) {
-            steps += CommandStep("Set SurfaceFlinger latch_unsignaled=0", "setprop debug.sf.latch_unsignaled 0")
-            steps += CommandStep("Set SurfaceFlinger hw=1", "setprop debug.sf.hw 1")
-            steps += CommandStep("Set debug.enabletr=1", "setprop debug.enabletr 1")
-        }
-
         if (config.freezeCpuHogs) {
             steps += CommandStep("Trim GMS core background worker", "am kill com.google.android.gms")
             steps += CommandStep("Trim GMS unstable worker", "am kill com.google.android.gms.unstable")
@@ -150,11 +148,11 @@ object CommandScripts {
             steps += CommandStep("Enable cached-apps freezer", "settings put global cached_apps_freezer enabled")
             steps += CommandStep("Disable restricted networking mode", "settings put global restricted_networking_mode 0")
             steps += CommandStep("Trim 512MB app caches", "pm trim-caches 512M")
-            if (isRoot) {
-                steps += CommandStep("Sync & drop kernel page caches (root)", "sync && echo 3 > /proc/sys/vm/drop_caches")
-                steps += CommandStep("Set kernel min_free_kbytes=8192 (root)", "echo 8192 > /proc/sys/vm/min_free_kbytes")
-                steps += CommandStep("Set kernel swappiness=20 (root)", "echo 20 > /proc/sys/vm/swappiness")
-            }
+        }
+
+        if (isRoot && config.rootVmTweaks) {
+            steps += CommandStep("Set kernel min_free_kbytes=8192 (root)", "echo 8192 > /proc/sys/vm/min_free_kbytes")
+            steps += CommandStep("Set kernel swappiness=20 (root)", "echo 20 > /proc/sys/vm/swappiness")
         }
 
         return steps
@@ -173,16 +171,6 @@ object CommandScripts {
             "settings put $namespace $key ${shellQuote(saved)}"
         }
         return CommandStep(label, cmd)
-    }
-
-    private fun buildRestorePropStep(
-        label: String,
-        prop: String,
-        saved: String?
-    ): CommandStep? {
-        if (saved == null) return null
-        val value = if (saved == BoostSnapshot.UNSET) "" else saved
-        return CommandStep(label, "setprop $prop ${shellQuote(value)}")
     }
 
     fun buildBoostOffSteps(
@@ -276,22 +264,24 @@ object CommandScripts {
             )
         }
 
-        listOfNotNull(
-            buildRestorePropStep("Restore debug.sf.latch_unsignaled", "debug.sf.latch_unsignaled", snapshot.debugSfLatchUnsignaled),
-            buildRestorePropStep("Restore debug.sf.hw", "debug.sf.hw", snapshot.debugSfHw),
-            buildRestorePropStep("Restore debug.enabletr", "debug.enabletr", snapshot.debugEnabletr)
-        ).forEach { steps += it }
-
         return steps
     }
 
-    fun buildRadioOffOnSteps(btConnected: Boolean, preserveWifi: Boolean = false): List<CommandStep> {
+    fun buildRadioOffOnSteps(
+        btConnected: Boolean,
+        preserveWifi: Boolean = false,
+        mobileDataOn: Boolean = true,
+        btDetection: BtConnectionDetection = if (btConnected) BtConnectionDetection.CONNECTED else BtConnectionDetection.DISCONNECTED,
+        bluetoothOn: Boolean = true
+    ): List<CommandStep> {
         val steps = mutableListOf<CommandStep>()
 
-        steps += CommandStep(
-            "Keep Mobile Data ON explicitly",
-            "svc data enable && settings put global mobile_data 1"
-        )
+        if (mobileDataOn) {
+            steps += CommandStep(
+                "Keep Mobile Data ON explicitly",
+                "svc data enable && settings put global mobile_data 1"
+            )
+        }
 
         if (preserveWifi) {
             steps += CommandStep("Disable WiFi background scan (keep WiFi ON)", "settings put global wifi_scan_always_enabled 0")
@@ -302,20 +292,18 @@ object CommandScripts {
             steps += CommandStep("Disable WiFi wakeup", "settings put global wifi_wakeup_enabled 0")
         }
 
-        if (!btConnected) {
-            steps += CommandStep("Bluetooth OFF (no active headset detected)", "svc bluetooth disable && settings put global bluetooth_on 0")
-        } else {
-            steps += CommandStep("Disable BLE background scan (keep BT ON)", "settings put global ble_scan_always_enabled 0")
-            steps += CommandStep("Disable BT absolute volume override", "settings put global bluetooth_disable_absolute_volume 0")
+        if (bluetoothOn) {
+            if (btDetection == BtConnectionDetection.DISCONNECTED && !btConnected) {
+                steps += CommandStep("Bluetooth OFF (clearly disconnected)", "svc bluetooth disable && settings put global bluetooth_on 0")
+            } else {
+                steps += CommandStep("Disable BLE background scan (keep BT ON)", "settings put global ble_scan_always_enabled 0")
+                steps += CommandStep("Disable BT absolute volume override", "settings put global bluetooth_disable_absolute_volume 0")
+            }
         }
 
         steps += CommandStep("Turn NFC OFF", "svc nfc disable")
         steps += CommandStep("Disable Location mode", "settings put secure location_mode 0")
         steps += CommandStep("Enable location global kill switch", "settings put global location_global_kill_switch 1")
-        steps += CommandStep("Set preferred_network_mode=0", "settings put global preferred_network_mode 0")
-        steps += CommandStep("Set cds_mode=0", "settings put global cds_mode 0")
-        steps += CommandStep("Disable always_on_vpn_lockdown", "settings put global always_on_vpn_lockdown 0")
-        steps += CommandStep("Clear wifi_p2p_pending_factory_reset", "settings put global wifi_p2p_pending_factory_reset 0")
 
         return steps
     }
@@ -355,18 +343,6 @@ object CommandScripts {
 
         if (snapshot.mobileDataOn == false) {
             steps += CommandStep("Restore Mobile Data OFF", "svc data disable && settings put global mobile_data 0")
-        }
-        buildRestoreSettingStep("Restore preferred_network_mode", "global", "preferred_network_mode", snapshot.preferredNetworkMode)?.let {
-            steps += it
-        }
-        buildRestoreSettingStep("Restore cds_mode", "global", "cds_mode", snapshot.cdsMode)?.let {
-            steps += it
-        }
-        buildRestoreSettingStep("Restore always_on_vpn_lockdown", "global", "always_on_vpn_lockdown", snapshot.alwaysOnVpnLockdown)?.let {
-            steps += it
-        }
-        buildRestoreSettingStep("Restore wifi_p2p_pending_factory_reset", "global", "wifi_p2p_pending_factory_reset", snapshot.wifiP2pPendingFactoryReset)?.let {
-            steps += it
         }
 
         return steps
@@ -533,17 +509,25 @@ object CommandScripts {
         return hogs.sortedByDescending { it.cpuPercent }.take(5)
     }
 
-    fun parseAudioAndBluetooth(
+    fun detectBluetoothConnection(
         btOnRaw: String,
         audioOutput: String,
         btManagerOutput: String
-    ): Triple<Boolean, String, String> {
-        val btOn = btOnRaw.trim() == "1"
-        if (!btOn) {
-            return Triple(false, "Disconnected (Bluetooth OFF)", "Phone Speaker")
+    ): BtConnectionDetection {
+        val btTrim = btOnRaw.trim()
+        if (btTrim == "0") return BtConnectionDetection.DISCONNECTED
+        if (btTrim != "1") return BtConnectionDetection.UNCERTAIN
+        if (audioOutput.isBlank() || btManagerOutput.isBlank()) {
+            return BtConnectionDetection.UNCERTAIN
+        }
+        if (audioOutput.contains("Permission Denial", ignoreCase = true) ||
+            btManagerOutput.contains("Permission Denial", ignoreCase = true) ||
+            btManagerOutput.contains("Can't find service", ignoreCase = true)
+        ) {
+            return BtConnectionDetection.UNCERTAIN
         }
 
-        val activeRoute = Regex("""Devices:\s*(speaker|bt_a2dp|headset|headphone)""")
+        val activeRoute = Regex("""Devices:\s*(speaker|bt_a2dp|bt_sco|ble_headset|headset|headphone)""")
             .findAll(audioOutput)
             .lastOrNull()
             ?.groupValues
@@ -556,7 +540,45 @@ object CommandScripts {
             ?.getOrNull(1)
             ?.trim()
 
-        val managerConnected = btManagerOutput.contains("state=connected", ignoreCase = true)
+        val managerConnected = btManagerOutput.contains("state=connected", ignoreCase = true) ||
+            Regex("""mConnectionState\s*=\s*2\b""").containsMatchIn(btManagerOutput) ||
+            Regex("""ConnectionState:\s*CONNECTED\b""", RegexOption.IGNORE_CASE).containsMatchIn(btManagerOutput) ||
+            Regex("""(?:A2dp|Headset|LeAudio)StateMachine.*Connected""", RegexOption.IGNORE_CASE).containsMatchIn(btManagerOutput)
+
+        val connected = !a2dpName.isNullOrEmpty() ||
+            managerConnected ||
+            activeRoute == "bt_a2dp" ||
+            activeRoute == "bt_sco" ||
+            activeRoute == "ble_headset"
+
+        return if (connected) BtConnectionDetection.CONNECTED else BtConnectionDetection.DISCONNECTED
+    }
+
+    fun parseAudioAndBluetooth(
+        btOnRaw: String,
+        audioOutput: String,
+        btManagerOutput: String
+    ): Triple<Boolean, String, String> {
+        val btOn = btOnRaw.trim() == "1"
+        if (!btOn) {
+            return Triple(false, "Disconnected (Bluetooth OFF)", "Phone Speaker")
+        }
+
+        val detection = detectBluetoothConnection(btOnRaw, audioOutput, btManagerOutput)
+
+        val activeRoute = Regex("""Devices:\s*(speaker|bt_a2dp|bt_sco|ble_headset|headset|headphone)""")
+            .findAll(audioOutput)
+            .lastOrNull()
+            ?.groupValues
+            ?.getOrNull(1)
+            .orEmpty()
+
+        val a2dpName = Regex("""type:0x80\s*\(bt_a2dp\).*?name:([^\s]+(?:\s+[^\s]+)*?)\s+addr:""")
+            .find(audioOutput)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+
         val managerName = Regex("""name:\s*(.+)""")
             .find(btManagerOutput)
             ?.groupValues
@@ -564,15 +586,19 @@ object CommandScripts {
             ?.trim()
 
         val btName = a2dpName?.takeIf { it.isNotEmpty() } ?: managerName?.takeIf { it.isNotEmpty() }
-        val connected = !a2dpName.isNullOrEmpty() || managerConnected || activeRoute == "bt_a2dp"
+        val connected = detection == BtConnectionDetection.CONNECTED
 
         return when {
-            !btName.isNullOrEmpty() && activeRoute == "bt_a2dp" ->
+            detection == BtConnectionDetection.UNCERTAIN ->
+                Triple(false, "Detection Uncertain (Bluetooth kept ON)", "Phone Speaker")
+            !btName.isNullOrEmpty() && (activeRoute == "bt_a2dp" || activeRoute == "bt_sco" || activeRoute == "ble_headset") ->
                 Triple(true, "$btName (Connected & Active)", "Bluetooth A2DP Stereo")
             !btName.isNullOrEmpty() ->
                 Triple(connected, "$btName (Paired, Audio on ${activeRoute.ifEmpty { "Speaker" }})", "Phone Speaker")
+            connected ->
+                Triple(true, "Bluetooth Audio Connected", "Bluetooth A2DP Stereo")
             else ->
-                Triple(connected, "None Connected (Bluetooth ON)", "Phone Speaker")
+                Triple(false, "None Connected (Bluetooth ON)", "Phone Speaker")
         }
     }
 
@@ -584,6 +610,7 @@ object CommandScripts {
         audioOutput: String,
         btManagerOutput: String
     ): RadioStatus {
+        val detection = detectBluetoothConnection(btOnRaw, audioOutput, btManagerOutput)
         val (btConnected, btLabel, _) = parseAudioAndBluetooth(btOnRaw, audioOutput, btManagerOutput)
         val btName = btLabel.takeIf { btConnected }?.substringBefore(" (")
         val locInt = locationModeRaw.trim().toIntOrNull() ?: 0
@@ -594,6 +621,7 @@ object CommandScripts {
             locationOn = locInt > 0,
             btDeviceName = btName,
             btConnected = btConnected,
+            btDetection = detection,
             lastUpdatedMs = System.currentTimeMillis()
         )
     }

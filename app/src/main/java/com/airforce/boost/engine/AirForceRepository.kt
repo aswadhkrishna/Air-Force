@@ -16,6 +16,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.airforce.boost.model.BoostConfig
 import com.airforce.boost.model.BoostSnapshot
+import com.airforce.boost.model.BtConnectionDetection
 import com.airforce.boost.model.DiagnosticReport
 import com.airforce.boost.model.DirtyRestoreState
 import com.airforce.boost.model.ExecutionBackend
@@ -110,14 +111,15 @@ class AirForceRepository(
                     gameModeDownscale = prefs[Keys.GAME_MODE_DOWNSCALE] ?: true,
                     zeroLatencyTouch = prefs[Keys.ZERO_LATENCY_TOUCH] ?: true,
                     networkDnsFix = prefs[Keys.NETWORK_DNS_FIX] ?: true,
+                    cloudflarePrivateDns = prefs[Keys.CLOUDFLARE_DNS] ?: false,
                     blockHeadsUp = prefs[Keys.BLOCK_HEADS_UP] ?: true,
                     btAudioOptimize = prefs[Keys.BT_AUDIO_OPTIMIZE] ?: true,
                     dozeWhitelist = prefs[Keys.DOZE_WHITELIST] ?: true,
-                    surfaceFlingerTweaks = prefs[Keys.SURFACE_FLINGER] ?: true,
-                    freezeCpuHogs = prefs[Keys.FREEZE_CPU_HOGS] ?: true,
+                    freezeCpuHogs = prefs[Keys.FREEZE_CPU_HOGS] ?: false,
                     audioHalFix = prefs[Keys.AUDIO_HAL_FIX] ?: true,
                     ramCleanup = prefs[Keys.RAM_CLEANUP] ?: true,
-                    autoRadioOffOnBoost = prefs[Keys.AUTO_RADIO_OFF] ?: true,
+                    rootVmTweaks = prefs[Keys.ROOT_VM_TWEAKS] ?: false,
+                    autoRadioOffOnBoost = prefs[Keys.AUTO_RADIO_OFF] ?: false,
                     coolDownBatterySaver = prefs[Keys.COOLDOWN_BATTERY_SAVER] ?: true
                 )
 
@@ -155,13 +157,14 @@ class AirForceRepository(
             prefs[Keys.GAME_MODE_DOWNSCALE] = updated.gameModeDownscale
             prefs[Keys.ZERO_LATENCY_TOUCH] = updated.zeroLatencyTouch
             prefs[Keys.NETWORK_DNS_FIX] = updated.networkDnsFix
+            prefs[Keys.CLOUDFLARE_DNS] = updated.cloudflarePrivateDns
             prefs[Keys.BLOCK_HEADS_UP] = updated.blockHeadsUp
             prefs[Keys.BT_AUDIO_OPTIMIZE] = updated.btAudioOptimize
             prefs[Keys.DOZE_WHITELIST] = updated.dozeWhitelist
-            prefs[Keys.SURFACE_FLINGER] = updated.surfaceFlingerTweaks
             prefs[Keys.FREEZE_CPU_HOGS] = updated.freezeCpuHogs
             prefs[Keys.AUDIO_HAL_FIX] = updated.audioHalFix
             prefs[Keys.RAM_CLEANUP] = updated.ramCleanup
+            prefs[Keys.ROOT_VM_TWEAKS] = updated.rootVmTweaks
             prefs[Keys.AUTO_RADIO_OFF] = updated.autoRadioOffOnBoost
             prefs[Keys.COOLDOWN_BATTERY_SAVER] = updated.coolDownBatterySaver
         }
@@ -403,6 +406,7 @@ class AirForceRepository(
     private suspend fun activateRadioOffInternal(preserveWifi: Boolean = false): Pair<Int, List<String>> {
         executor.log("RADIO-OFF", LogLevel.INFO, "Activating RadioOff Clean Signal Mode...")
         val currentRadio = refreshRadioStatus()
+        val btKeptOn = !currentRadio.bluetoothOn || currentRadio.btDetection != BtConnectionDetection.DISCONNECTED
         val prefsBefore = context.airForceDataStore.data.first()
         val alreadyDirty = prefsBefore[Keys.RADIO_OFF_DIRTY] ?: false
         if (!alreadyDirty) {
@@ -410,13 +414,19 @@ class AirForceRepository(
             val snapshot = captureRadioSnapshot(
                 currentRadio = currentRadio,
                 wifiWasPreserved = preserveWifi,
-                btWasKeptOn = currentRadio.btConnected
+                btWasKeptOn = btKeptOn
             )
             saveRadioSnapshot(snapshot)
         }
         setRadioOffDirty(true)
 
-        val steps = CommandScripts.buildRadioOffOnSteps(currentRadio.btConnected, preserveWifi = preserveWifi)
+        val steps = CommandScripts.buildRadioOffOnSteps(
+            btConnected = currentRadio.btConnected,
+            preserveWifi = preserveWifi,
+            mobileDataOn = currentRadio.mobileDataOn,
+            btDetection = currentRadio.btDetection,
+            bluetoothOn = currentRadio.bluetoothOn
+        )
         val (succeeded, failures) = executeStepsCollectErrors("RADIO-OFF", steps)
         val activated = succeeded > 0 && failures.size < steps.size
         if (!activated && !alreadyDirty) {
@@ -683,9 +693,6 @@ class AirForceRepository(
     private suspend fun readSetting(namespace: String, key: String): String? =
         CommandScripts.parseSettingValue(executor.exec("settings get $namespace $key"))
 
-    private suspend fun readProp(prop: String): String? =
-        CommandScripts.parsePropValue(executor.exec("getprop $prop"))
-
     private suspend fun captureBoostSnapshot(cfg: BoostConfig, isRoot: Boolean): BoostSnapshot {
         val pkg = CommandScripts.sanitizeIdentifier(cfg.targetPackage, "com.krafton.bgmilite")
         val qPkg = CommandScripts.shellQuote(pkg)
@@ -703,8 +710,8 @@ class AirForceRepository(
         val touchBlock = if (cfg.zeroLatencyTouch) readSetting("secure", "touch_blocking_period") else null
         val wifiScan = if (cfg.networkDnsFix) readSetting("global", "wifi_scan_always_enabled") else null
         val wifiSave = if (cfg.networkDnsFix) readSetting("global", "wifi_power_save") else null
-        val dnsMode = if (cfg.networkDnsFix) readSetting("global", "private_dns_mode") else null
-        val dnsSpec = if (cfg.networkDnsFix) readSetting("global", "private_dns_specifier") else null
+        val dnsMode = if (cfg.cloudflarePrivateDns) readSetting("global", "private_dns_mode") else null
+        val dnsSpec = if (cfg.cloudflarePrivateDns) readSetting("global", "private_dns_specifier") else null
         val headsUp = if (cfg.blockHeadsUp) readSetting("global", "heads_up_notifications_enabled") else null
         val bleScan = if (cfg.btAudioOptimize) readSetting("global", "ble_scan_always_enabled") else null
         val absVol = if (cfg.btAudioOptimize) readSetting("global", "bluetooth_disable_absolute_volume") else null
@@ -719,9 +726,6 @@ class AirForceRepository(
             val res = executor.exec("am get-standby-bucket $qPkg")
             if (res.isSuccess) CommandScripts.parseStandbyBucketName(res.stdout) else null
         } else null
-        val sfLatch = if (cfg.surfaceFlingerTweaks) readProp("debug.sf.latch_unsignaled") else null
-        val sfHw = if (cfg.surfaceFlingerTweaks) readProp("debug.sf.hw") else null
-        val sfEnableTr = if (cfg.surfaceFlingerTweaks) readProp("debug.enabletr") else null
         val muteStreams = if (cfg.audioHalFix) readSetting("system", "mute_streams_affected") else null
         val soundEffects = if (cfg.audioHalFix) readSetting("system", "sound_effects_enabled") else null
         val dtmf = if (cfg.audioHalFix) readSetting("system", "dtmf_tone") else null
@@ -730,8 +734,8 @@ class AirForceRepository(
         val vibrateTouch = if (cfg.audioHalFix) readSetting("system", "vibrate_on_touch") else null
         val freezer = if (cfg.ramCleanup) readSetting("global", "cached_apps_freezer") else null
         val restrictedNet = if (cfg.ramCleanup) readSetting("global", "restricted_networking_mode") else null
-        val swappiness = if (cfg.ramCleanup && isRoot) CommandScripts.parseSysctlValue(executor.exec("cat /proc/sys/vm/swappiness")) else null
-        val minFree = if (cfg.ramCleanup && isRoot) CommandScripts.parseSysctlValue(executor.exec("cat /proc/sys/vm/min_free_kbytes")) else null
+        val swappiness = if (isRoot && cfg.rootVmTweaks) CommandScripts.parseSysctlValue(executor.exec("cat /proc/sys/vm/swappiness")) else null
+        val minFree = if (isRoot && cfg.rootVmTweaks) CommandScripts.parseSysctlValue(executor.exec("cat /proc/sys/vm/min_free_kbytes")) else null
 
         return BoostSnapshot(
             targetPackage = pkg,
@@ -756,9 +760,6 @@ class AirForceRepository(
             a2dpHdCodecEnable = a2dpHd,
             wasDeviceIdleWhitelisted = whitelisted,
             standbyBucket = standbyBucket,
-            debugSfLatchUnsignaled = sfLatch,
-            debugSfHw = sfHw,
-            debugEnabletr = sfEnableTr,
             muteStreamsAffected = muteStreams,
             soundEffectsEnabled = soundEffects,
             dtmfTone = dtmf,
@@ -791,11 +792,7 @@ class AirForceRepository(
             wifiScanAlwaysEnabled = readSetting("global", "wifi_scan_always_enabled"),
             wifiWakeupEnabled = readSetting("global", "wifi_wakeup_enabled"),
             bleScanAlwaysEnabled = readSetting("global", "ble_scan_always_enabled"),
-            bluetoothDisableAbsoluteVolume = readSetting("global", "bluetooth_disable_absolute_volume"),
-            preferredNetworkMode = readSetting("global", "preferred_network_mode"),
-            cdsMode = readSetting("global", "cds_mode"),
-            alwaysOnVpnLockdown = readSetting("global", "always_on_vpn_lockdown"),
-            wifiP2pPendingFactoryReset = readSetting("global", "wifi_p2p_pending_factory_reset")
+            bluetoothDisableAbsoluteVolume = readSetting("global", "bluetooth_disable_absolute_volume")
         )
     }
 
@@ -849,9 +846,6 @@ class AirForceRepository(
             p.putOrRemove(Keys.SNAP_BOOST_A2DP_HD, s.a2dpHdCodecEnable)
             p.putOrRemoveBool(Keys.SNAP_BOOST_DOZE_WL, s.wasDeviceIdleWhitelisted)
             p.putOrRemove(Keys.SNAP_BOOST_STANDBY_BUCKET, s.standbyBucket)
-            p.putOrRemove(Keys.SNAP_BOOST_SF_LATCH, s.debugSfLatchUnsignaled)
-            p.putOrRemove(Keys.SNAP_BOOST_SF_HW, s.debugSfHw)
-            p.putOrRemove(Keys.SNAP_BOOST_SF_TR, s.debugEnabletr)
             p.putOrRemove(Keys.SNAP_BOOST_MUTE_STREAMS, s.muteStreamsAffected)
             p.putOrRemove(Keys.SNAP_BOOST_SOUND_FX, s.soundEffectsEnabled)
             p.putOrRemove(Keys.SNAP_BOOST_DTMF, s.dtmfTone)
@@ -888,9 +882,6 @@ class AirForceRepository(
         a2dpHdCodecEnable = p[Keys.SNAP_BOOST_A2DP_HD],
         wasDeviceIdleWhitelisted = p[Keys.SNAP_BOOST_DOZE_WL],
         standbyBucket = p[Keys.SNAP_BOOST_STANDBY_BUCKET],
-        debugSfLatchUnsignaled = p[Keys.SNAP_BOOST_SF_LATCH],
-        debugSfHw = p[Keys.SNAP_BOOST_SF_HW],
-        debugEnabletr = p[Keys.SNAP_BOOST_SF_TR],
         muteStreamsAffected = p[Keys.SNAP_BOOST_MUTE_STREAMS],
         soundEffectsEnabled = p[Keys.SNAP_BOOST_SOUND_FX],
         dtmfTone = p[Keys.SNAP_BOOST_DTMF],
@@ -913,7 +904,6 @@ class AirForceRepository(
                 Keys.SNAP_BOOST_DNS_MODE, Keys.SNAP_BOOST_DNS_SPEC, Keys.SNAP_BOOST_HEADS_UP,
                 Keys.SNAP_BOOST_BLE_SCAN, Keys.SNAP_BOOST_ABS_VOL, Keys.SNAP_BOOST_VIVO_SPAT,
                 Keys.SNAP_BOOST_AUDIO_PREF, Keys.SNAP_BOOST_A2DP_HD, Keys.SNAP_BOOST_STANDBY_BUCKET,
-                Keys.SNAP_BOOST_SF_LATCH, Keys.SNAP_BOOST_SF_HW, Keys.SNAP_BOOST_SF_TR,
                 Keys.SNAP_BOOST_MUTE_STREAMS, Keys.SNAP_BOOST_SOUND_FX,
                 Keys.SNAP_BOOST_DTMF, Keys.SNAP_BOOST_LOCK_SOUND, Keys.SNAP_BOOST_HAPTIC,
                 Keys.SNAP_BOOST_VIBRATE_TOUCH, Keys.SNAP_BOOST_FREEZER, Keys.SNAP_BOOST_RESTRICTED_NET,
@@ -937,10 +927,6 @@ class AirForceRepository(
             p.putOrRemove(Keys.SNAP_RADIO_WIFI_WAKEUP, s.wifiWakeupEnabled)
             p.putOrRemove(Keys.SNAP_RADIO_BLE_SCAN, s.bleScanAlwaysEnabled)
             p.putOrRemove(Keys.SNAP_RADIO_ABS_VOL, s.bluetoothDisableAbsoluteVolume)
-            p.putOrRemove(Keys.SNAP_RADIO_PREF_NET, s.preferredNetworkMode)
-            p.putOrRemove(Keys.SNAP_RADIO_CDS_MODE, s.cdsMode)
-            p.putOrRemove(Keys.SNAP_RADIO_VPN_LOCKDOWN, s.alwaysOnVpnLockdown)
-            p.putOrRemove(Keys.SNAP_RADIO_P2P_RESET, s.wifiP2pPendingFactoryReset)
         }
     }
 
@@ -956,11 +942,7 @@ class AirForceRepository(
         wifiScanAlwaysEnabled = p[Keys.SNAP_RADIO_WIFI_SCAN],
         wifiWakeupEnabled = p[Keys.SNAP_RADIO_WIFI_WAKEUP],
         bleScanAlwaysEnabled = p[Keys.SNAP_RADIO_BLE_SCAN],
-        bluetoothDisableAbsoluteVolume = p[Keys.SNAP_RADIO_ABS_VOL],
-        preferredNetworkMode = p[Keys.SNAP_RADIO_PREF_NET],
-        cdsMode = p[Keys.SNAP_RADIO_CDS_MODE],
-        alwaysOnVpnLockdown = p[Keys.SNAP_RADIO_VPN_LOCKDOWN],
-        wifiP2pPendingFactoryReset = p[Keys.SNAP_RADIO_P2P_RESET]
+        bluetoothDisableAbsoluteVolume = p[Keys.SNAP_RADIO_ABS_VOL]
     )
 
     private suspend fun clearRadioSnapshot() {
@@ -971,9 +953,7 @@ class AirForceRepository(
             ).forEach { p.remove(it) }
             listOf(
                 Keys.SNAP_RADIO_LOC_MODE, Keys.SNAP_RADIO_LOC_KILL, Keys.SNAP_RADIO_WIFI_SCAN,
-                Keys.SNAP_RADIO_WIFI_WAKEUP, Keys.SNAP_RADIO_BLE_SCAN, Keys.SNAP_RADIO_ABS_VOL,
-                Keys.SNAP_RADIO_PREF_NET, Keys.SNAP_RADIO_CDS_MODE, Keys.SNAP_RADIO_VPN_LOCKDOWN,
-                Keys.SNAP_RADIO_P2P_RESET
+                Keys.SNAP_RADIO_WIFI_WAKEUP, Keys.SNAP_RADIO_BLE_SCAN, Keys.SNAP_RADIO_ABS_VOL
             ).forEach { p.remove(it) }
         }
     }
@@ -988,13 +968,14 @@ class AirForceRepository(
         val GAME_MODE_DOWNSCALE = booleanPreferencesKey("game_mode_downscale")
         val ZERO_LATENCY_TOUCH = booleanPreferencesKey("zero_latency_touch")
         val NETWORK_DNS_FIX = booleanPreferencesKey("network_dns_fix")
+        val CLOUDFLARE_DNS = booleanPreferencesKey("cloudflare_private_dns")
         val BLOCK_HEADS_UP = booleanPreferencesKey("block_heads_up")
         val BT_AUDIO_OPTIMIZE = booleanPreferencesKey("bt_audio_optimize")
         val DOZE_WHITELIST = booleanPreferencesKey("doze_whitelist")
-        val SURFACE_FLINGER = booleanPreferencesKey("surface_flinger")
         val FREEZE_CPU_HOGS = booleanPreferencesKey("freeze_cpu_hogs")
         val AUDIO_HAL_FIX = booleanPreferencesKey("audio_hal_fix")
         val RAM_CLEANUP = booleanPreferencesKey("ram_cleanup")
+        val ROOT_VM_TWEAKS = booleanPreferencesKey("root_vm_tweaks")
         val AUTO_RADIO_OFF = booleanPreferencesKey("auto_radio_off")
         val COOLDOWN_BATTERY_SAVER = booleanPreferencesKey("cooldown_battery_saver")
 
@@ -1023,9 +1004,6 @@ class AirForceRepository(
         val SNAP_BOOST_A2DP_HD = stringPreferencesKey("snap_boost_a2dp_hd")
         val SNAP_BOOST_DOZE_WL = booleanPreferencesKey("snap_boost_doze_wl")
         val SNAP_BOOST_STANDBY_BUCKET = stringPreferencesKey("snap_boost_standby_bucket")
-        val SNAP_BOOST_SF_LATCH = stringPreferencesKey("snap_boost_sf_latch")
-        val SNAP_BOOST_SF_HW = stringPreferencesKey("snap_boost_sf_hw")
-        val SNAP_BOOST_SF_TR = stringPreferencesKey("snap_boost_sf_tr")
         val SNAP_BOOST_MUTE_STREAMS = stringPreferencesKey("snap_boost_mute_streams")
         val SNAP_BOOST_SOUND_FX = stringPreferencesKey("snap_boost_sound_fx")
         val SNAP_BOOST_DTMF = stringPreferencesKey("snap_boost_dtmf")
@@ -1049,9 +1027,5 @@ class AirForceRepository(
         val SNAP_RADIO_WIFI_WAKEUP = stringPreferencesKey("snap_radio_wifi_wakeup")
         val SNAP_RADIO_BLE_SCAN = stringPreferencesKey("snap_radio_ble_scan")
         val SNAP_RADIO_ABS_VOL = stringPreferencesKey("snap_radio_abs_vol")
-        val SNAP_RADIO_PREF_NET = stringPreferencesKey("snap_radio_pref_net")
-        val SNAP_RADIO_CDS_MODE = stringPreferencesKey("snap_radio_cds_mode")
-        val SNAP_RADIO_VPN_LOCKDOWN = stringPreferencesKey("snap_radio_vpn_lockdown")
-        val SNAP_RADIO_P2P_RESET = stringPreferencesKey("snap_radio_p2p_reset")
     }
 }

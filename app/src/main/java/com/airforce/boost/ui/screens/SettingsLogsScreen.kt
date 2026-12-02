@@ -176,11 +176,11 @@ fun SettingsLogsScreen(viewModel: AirForceViewModel) {
                 Spacer(modifier = Modifier.height(8.dp))
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
                 ModuleToggleRow(
-                    title = "SurfaceFlinger Tweaks",
-                    subtitle = "Sets debug.sf.hw=1 & debug.enabletr=1 when shell permits",
-                    checked = config.surfaceFlingerTweaks,
+                    title = "Root Kernel VM Tweaks (Opt-in)",
+                    subtitle = "Sets min_free_kbytes & swappiness only when active backend is Root (restored on Cool-Down)",
+                    checked = config.rootVmTweaks,
                     onCheckedChange = { checked ->
-                        viewModel.updateConfig { it.copy(surfaceFlingerTweaks = checked) }
+                        viewModel.updateConfig { it.copy(rootVmTweaks = checked) }
                     }
                 )
                 ModuleToggleRow(

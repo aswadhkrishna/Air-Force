@@ -99,14 +99,15 @@ data class BoostConfig(
     val gameModeDownscale: Boolean = true,
     val zeroLatencyTouch: Boolean = true,
     val networkDnsFix: Boolean = true,
+    val cloudflarePrivateDns: Boolean = false,
     val blockHeadsUp: Boolean = true,
     val btAudioOptimize: Boolean = true,
     val dozeWhitelist: Boolean = true,
-    val surfaceFlingerTweaks: Boolean = true,
-    val freezeCpuHogs: Boolean = true,
+    val freezeCpuHogs: Boolean = false,
     val audioHalFix: Boolean = true,
     val ramCleanup: Boolean = true,
-    val autoRadioOffOnBoost: Boolean = true,
+    val rootVmTweaks: Boolean = false,
+    val autoRadioOffOnBoost: Boolean = false,
     val coolDownBatterySaver: Boolean = true
 )
 
@@ -133,9 +134,6 @@ data class BoostSnapshot(
     val a2dpHdCodecEnable: String? = null,
     val wasDeviceIdleWhitelisted: Boolean? = null,
     val standbyBucket: String? = null,
-    val debugSfLatchUnsignaled: String? = null,
-    val debugSfHw: String? = null,
-    val debugEnabletr: String? = null,
     val muteStreamsAffected: String? = null,
     val soundEffectsEnabled: String? = null,
     val dtmfTone: String? = null,
@@ -164,12 +162,14 @@ data class RadioSnapshot(
     val wifiScanAlwaysEnabled: String? = null,
     val wifiWakeupEnabled: String? = null,
     val bleScanAlwaysEnabled: String? = null,
-    val bluetoothDisableAbsoluteVolume: String? = null,
-    val preferredNetworkMode: String? = null,
-    val cdsMode: String? = null,
-    val alwaysOnVpnLockdown: String? = null,
-    val wifiP2pPendingFactoryReset: String? = null
+    val bluetoothDisableAbsoluteVolume: String? = null
 )
+
+enum class BtConnectionDetection {
+    DISCONNECTED,
+    CONNECTED,
+    UNCERTAIN
+}
 
 data class DirtyRestoreState(
     val boostDirty: Boolean = false,
@@ -184,6 +184,7 @@ data class RadioStatus(
     val locationOn: Boolean = false,
     val btDeviceName: String? = null,
     val btConnected: Boolean = false,
+    val btDetection: BtConnectionDetection = BtConnectionDetection.UNCERTAIN,
     val lastUpdatedMs: Long = 0L,
     val probeErrors: List<String> = emptyList()
 )
