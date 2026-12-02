@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -539,10 +540,11 @@ class AirForceRepository(
         }
     }
 
-    suspend fun refreshTelemetrySnapshot(): TelemetrySnapshot {
+    suspend fun refreshTelemetrySnapshot(includeHeavy: Boolean = true): TelemetrySnapshot {
         val pkg = CommandScripts.sanitizeIdentifier(_config.value.targetPackage, "com.krafton.bgmilite")
         val qPkg = CommandScripts.shellQuote(pkg)
         val now = timeFormat.format(Date())
+        val prev = _telemetry.value
         val probeErrors = mutableListOf<String>()
 
         suspend fun probeRequired(label: String, cmd: String): ShellResult {
@@ -554,27 +556,80 @@ class AirForceRepository(
             return res
         }
 
+        // Light probes (run every 5s and on manual refresh)
         val thermalOut = probeRequired("thermalservice", "dumpsys thermalservice").stdout
         val batteryOut = probeRequired("battery", "dumpsys battery").stdout
         val meminfoOut = probeRequired("meminfo", "cat /proc/meminfo").stdout
-        val gameMemOut = probeRequired("game meminfo", "dumpsys meminfo $qPkg").stdout
-        val gameModeOut = probeRequired("game mode", "cmd game list-modes $qPkg").stdout
-        val gfxOut = probeRequired("gfxinfo", "dumpsys gfxinfo $qPkg").stdout
         val freqsOut = probeRequired("cpu freqs", "cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq").stdout
-        val maxFreqOut = executor.exec("cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq").stdout
-        val gpuLoadOut = executor.exec("cat /sys/class/devfreq/13000000.mali/load 2>/dev/null || cat /sys/kernel/gpu/gpu_busy 2>/dev/null").stdout
-        val gpuFreqOut = executor.exec("cat /sys/class/devfreq/13000000.mali/cur_freq 2>/dev/null").stdout
-        val pingRes = executor.exec("ping -c 2 -W 1 bgmi.krafton.com || ping -c 2 -W 1 8.8.8.8")
-        if (!pingRes.isSuccess) {
-            val msg = pingRes.stderr.ifEmpty { "ping failed (exit=${pingRes.exitCode})" }.lines().firstOrNull().orEmpty()
-            probeErrors += "ping: $msg"
+        val scalingMaxOut = executor.exec("cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq").stdout
+        val cpuinfoMaxOut = executor.exec("cat /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq").stdout
+        val gpuLoadOut = executor.exec(CommandScripts.buildSysfsProbeCommand(CommandScripts.GPU_LOAD_SYSFS_PATHS)).stdout
+        val gpuFreqOut = executor.exec(CommandScripts.buildSysfsProbeCommand(CommandScripts.GPU_FREQ_SYSFS_PATHS)).stdout
+
+        // Single short ping probe with hard timeout, run sequentially (in parallel with nothing else)
+        val pingRes = withTimeoutOrNull(TelemetryThresholds.PING_TIMEOUT_MS) {
+            executor.exec(
+                command = CommandScripts.buildSinglePingCommand(),
+                timeoutMs = TelemetryThresholds.PING_TIMEOUT_MS
+            )
         }
-        val pingOut = pingRes.stdout
-        val topOut = probeRequired("top", "top -bn1 | head -n 20").stdout
-        val wakeOut = executor.exec("dumpsys power | grep -E 'PARTIAL_WAKE_LOCK.*HELD' | head -5").stdout
-        val btOnOut = executor.exec("settings get global bluetooth_on").stdout
-        val audioOut = executor.exec("dumpsys audio").stdout
-        val btMgrOut = executor.exec("dumpsys bluetooth_manager").stdout
+        val pingOut = if (pingRes == null) {
+            probeErrors += "ping: timed out (${TelemetryThresholds.PING_TIMEOUT_MS}ms)"
+            ""
+        } else {
+            if (!pingRes.isSuccess) {
+                val msg = pingRes.stderr.ifEmpty { "ping failed (exit=${pingRes.exitCode})" }.lines().firstOrNull().orEmpty()
+                probeErrors += "ping: $msg"
+            }
+            pingRes.stdout
+        }
+
+        // Heavy probes (run every 30s during watch or on manual refresh)
+        val gamePssKb: Int?
+        val gameMode: String
+        val totalFrames: Int?
+        val jankyFrames: Int?
+        val slowUiFrames: Int?
+        val slowBitmaps: Int?
+        val topCpuHogs: List<com.airforce.boost.model.CpuHogProcess>
+        val activeWakelocks: List<String>
+        val btLabel: String
+        val audioRoute: String
+
+        if (includeHeavy) {
+            val gameMemOut = probeRequired("game meminfo", "dumpsys meminfo $qPkg").stdout
+            val gameModeOut = probeRequired("game mode", "cmd game list-modes $qPkg").stdout
+            val gfxOut = probeRequired("gfxinfo", "dumpsys gfxinfo $qPkg").stdout
+            val topOut = probeRequired("top", "top -bn1 | head -n 20").stdout
+            val wakeOut = executor.exec("dumpsys power | grep -E 'PARTIAL_WAKE_LOCK.*HELD' | head -5").stdout
+            val btOnOut = executor.exec("settings get global bluetooth_on").stdout
+            val audioOut = executor.exec("dumpsys audio").stdout
+            val btMgrOut = executor.exec("dumpsys bluetooth_manager").stdout
+
+            gamePssKb = CommandScripts.parseGamePssKb(gameMemOut)
+            gameMode = CommandScripts.parseGameMode(gameModeOut)
+            val gfx = CommandScripts.parseGfxInfo(gfxOut)
+            totalFrames = gfx.first
+            jankyFrames = gfx.second
+            slowUiFrames = gfx.third.first
+            slowBitmaps = gfx.third.second
+            topCpuHogs = CommandScripts.parseTopCpuHogs(topOut, pkg)
+            activeWakelocks = wakeOut.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(5)
+            val (_, parsedBtLabel, parsedAudioRoute) = CommandScripts.parseAudioAndBluetooth(btOnOut, audioOut, btMgrOut)
+            btLabel = parsedBtLabel
+            audioRoute = parsedAudioRoute
+        } else {
+            gamePssKb = prev.gamePssKb
+            gameMode = prev.gameMode
+            totalFrames = prev.totalFrames
+            jankyFrames = prev.jankyFrames
+            slowUiFrames = prev.slowUiFrames
+            slowBitmaps = prev.slowBitmaps
+            topCpuHogs = prev.topCpuHogs
+            activeWakelocks = prev.activeWakelocks
+            btLabel = prev.btDeviceLabel
+            audioRoute = prev.audioOutput
+        }
 
         if (probeErrors.isNotEmpty()) {
             executor.log("DIAG", LogLevel.WARN, "Telemetry probe errors: ${probeErrors.take(4).joinToString(" | ")}")
@@ -586,14 +641,12 @@ class AirForceRepository(
             if (it >= 0) it else fallbackBattery.first
         }
         val batteryTemp = CommandScripts.parseBatteryTemp(batteryOut) ?: fallbackBattery.second
-        val cpuTemp = CommandScripts.parseThermalTemperature(thermalOut, "CPU")
-        val skinTemp = CommandScripts.parseThermalTemperature(thermalOut, "SKIN")
+        val cpuTemp = CommandScripts.parseThermalTemperature(thermalOut, ThermalSensorType.CPU)
+        val skinTemp = CommandScripts.parseThermalTemperature(thermalOut, ThermalSensorType.SKIN)
         val thermalLevel = CommandScripts.parseThermalLevel(thermalOut).let {
             if (it >= 0) it else readLocalThermalStatus()
         }
-        val (cpuFreqs, cpuMax, cpuThrottled) = CommandScripts.parseCpuFreqs(freqsOut, maxFreqOut)
-        val (totalFrames, jankyFrames, slowPair) = CommandScripts.parseGfxInfo(gfxOut)
-        val (_, btLabel, audioRoute) = CommandScripts.parseAudioAndBluetooth(btOnOut, audioOut, btMgrOut)
+        val (cpuFreqs, cpuMax, cpuThrottled) = CommandScripts.parseCpuFreqs(freqsOut, scalingMaxOut, cpuinfoMaxOut)
 
         val snapshot = TelemetrySnapshot(
             timestamp = now,
@@ -609,17 +662,17 @@ class AirForceRepository(
             gpuLoad = gpuLoadOut.trim().ifEmpty { "N/A" },
             gpuFreq = gpuFreqOut.trim().ifEmpty { "N/A" },
             freeRamMb = CommandScripts.parseAvailableRamMb(meminfoOut),
-            gamePssKb = CommandScripts.parseGamePssKb(gameMemOut),
+            gamePssKb = gamePssKb,
             pingMs = CommandScripts.parsePingAvgMs(pingOut),
             totalFrames = totalFrames,
             jankyFrames = jankyFrames,
-            slowUiFrames = slowPair.first,
-            slowBitmaps = slowPair.second,
+            slowUiFrames = slowUiFrames,
+            slowBitmaps = slowBitmaps,
             btDeviceLabel = btLabel,
             audioOutput = audioRoute,
-            gameMode = CommandScripts.parseGameMode(gameModeOut),
-            topCpuHogs = CommandScripts.parseTopCpuHogs(topOut, pkg),
-            activeWakelocks = wakeOut.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(5),
+            gameMode = gameMode,
+            topCpuHogs = topCpuHogs,
+            activeWakelocks = activeWakelocks,
             probeErrors = probeErrors
         )
 
@@ -637,10 +690,22 @@ class AirForceRepository(
         _isWatching.value = true
         watchJob = scope.launch {
             resetJankCounter()
-            executor.log("DIAG", LogLevel.INFO, "Live Diagnostic Watch started (5s interval)")
+            executor.log("DIAG", LogLevel.INFO, "Live Diagnostic Watch started (5s light / 30s heavy interval)")
+            var lastHeavyAtMs = 0L
             while (isActive && _isWatching.value) {
-                refreshTelemetrySnapshot()
-                delay(5000L)
+                val tickStart = System.currentTimeMillis()
+                val runHeavy = (lastHeavyAtMs == 0L) || (tickStart - lastHeavyAtMs >= TelemetryThresholds.HEAVY_PROBE_INTERVAL_MS)
+                val snap = withTimeoutOrNull(TelemetryThresholds.LIGHT_PROBE_INTERVAL_MS) {
+                    refreshTelemetrySnapshot(includeHeavy = runHeavy)
+                }
+                if (snap == null) {
+                    executor.log("DIAG", LogLevel.WARN, "Telemetry watch tick exceeded 5s interval and was cancelled")
+                } else if (runHeavy) {
+                    lastHeavyAtMs = System.currentTimeMillis()
+                }
+                val elapsed = System.currentTimeMillis() - tickStart
+                val remaining = (TelemetryThresholds.LIGHT_PROBE_INTERVAL_MS - elapsed).coerceAtLeast(0L)
+                if (remaining > 0L) delay(remaining)
             }
         }
     }

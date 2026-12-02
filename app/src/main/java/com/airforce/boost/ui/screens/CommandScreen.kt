@@ -38,6 +38,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.airforce.boost.engine.TelemetryThresholds
 import com.airforce.boost.ui.AirForceViewModel
 import com.airforce.boost.ui.components.AdbConnectDialog
 import com.airforce.boost.ui.components.MetricTile
@@ -219,8 +220,8 @@ fun CommandScreen(viewModel: AirForceViewModel) {
                     label = "CPU Temp",
                     value = telemetry.cpuTempC?.let { "${it}°C" } ?: "--°C",
                     accent = when {
-                        (telemetry.cpuTempC ?: 0f) >= 45f -> AirForceColors.ThermalCrimson
-                        (telemetry.cpuTempC ?: 0f) >= 40f -> AirForceColors.AmberAlert
+                        (telemetry.cpuTempC ?: 0f) >= TelemetryThresholds.CPU_HIGH_TEMP_C -> AirForceColors.ThermalCrimson
+                        (telemetry.cpuTempC ?: 0f) >= TelemetryThresholds.CPU_WARM_TEMP_C -> AirForceColors.AmberAlert
                         else -> AirForceColors.TacticalEmerald
                     },
                     modifier = Modifier.weight(1f)
@@ -229,7 +230,8 @@ fun CommandScreen(viewModel: AirForceViewModel) {
                     label = "Skin Temp",
                     value = telemetry.skinTempC?.let { "${it}°C" } ?: "--°C",
                     accent = when {
-                        (telemetry.skinTempC ?: 0f) >= 42f -> AirForceColors.ThermalCrimson
+                        (telemetry.skinTempC ?: 0f) >= TelemetryThresholds.SKIN_HIGH_TEMP_C -> AirForceColors.ThermalCrimson
+                        (telemetry.skinTempC ?: 0f) >= TelemetryThresholds.SKIN_WARM_TEMP_C -> AirForceColors.AmberAlert
                         else -> AirForceColors.AfterburnerCyan
                     },
                     modifier = Modifier.weight(1f)

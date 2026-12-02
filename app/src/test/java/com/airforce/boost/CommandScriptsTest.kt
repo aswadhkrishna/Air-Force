@@ -1,12 +1,14 @@
 package com.airforce.boost
 
 import com.airforce.boost.engine.CommandScripts
+import com.airforce.boost.engine.ThermalSensorType
 import com.airforce.boost.model.BoostConfig
 import com.airforce.boost.model.BoostSnapshot
 import com.airforce.boost.model.BtConnectionDetection
 import com.airforce.boost.model.CpuHogProcess
 import com.airforce.boost.model.ExecutionBackend
 import com.airforce.boost.model.ExecutionMode
+import com.airforce.boost.model.FindingSeverity
 import com.airforce.boost.model.PrivilegeState
 import com.airforce.boost.model.RadioSnapshot
 import com.airforce.boost.model.TelemetrySnapshot
@@ -302,19 +304,31 @@ class CommandScriptsTest {
     }
 
     @Test
-    fun parseThermalAndBattery_extractsRealHalValues() {
+    fun parseThermalAndBattery_extractsRealHalValuesAndMatchesByMType() {
         val thermalSample = """
             Is thermal status override: false
             Thermal Status: 2
             Current temperatures from HAL:
-            Temperature{mValue=44.5, mType=0, mName=CPU, mStatus=0}
-            Temperature{mValue=41.2, mType=3, mName=SKIN, mStatus=1}
-            Temperature{mValue=38.0, mType=2, mName=BATTERY, mStatus=0}
+            Temperature{mValue=44.5, mType=0, mName=tsens_tz_sensor1, mStatus=0}
+            Temperature{mValue=41.2, mType=3, mName=xo-therm-adc, mStatus=1}
+            Temperature{mValue=38.0, mType=2, mName=battery, mStatus=0}
+            Temperature{mValue=51.0, mType=1, mName=gpuss-0, mStatus=0}
         """.trimIndent()
 
         assertEquals(2, CommandScripts.parseThermalLevel(thermalSample))
+        assertEquals(44.5f, CommandScripts.parseThermalTemperature(thermalSample, ThermalSensorType.CPU)!!, 0.01f)
+        assertEquals(51.0f, CommandScripts.parseThermalTemperature(thermalSample, ThermalSensorType.GPU)!!, 0.01f)
+        assertEquals(38.0f, CommandScripts.parseThermalTemperature(thermalSample, ThermalSensorType.BATTERY)!!, 0.01f)
+        assertEquals(41.2f, CommandScripts.parseThermalTemperature(thermalSample, ThermalSensorType.SKIN)!!, 0.01f)
         assertEquals(44.5f, CommandScripts.parseThermalTemperature(thermalSample, "CPU")!!, 0.01f)
         assertEquals(41.2f, CommandScripts.parseThermalTemperature(thermalSample, "SKIN")!!, 0.01f)
+
+        // Case-insensitive name fallback when mType does not match
+        val fallbackSample = """
+            Current temperatures from HAL:
+            Temperature{mValue=47.3, mType=99, mName=cpu-0-0, mStatus=0}
+        """.trimIndent()
+        assertEquals(47.3f, CommandScripts.parseThermalTemperature(fallbackSample, "CPU")!!, 0.01f)
 
         val batterySample = """
             Current Battery Service state:
@@ -326,7 +340,7 @@ class CommandScriptsTest {
     }
 
     @Test
-    fun parseGfxPingAndCpuFreqs_detectsThrottleAndPing() {
+    fun parseGfxPingGameModeAndCpuFreqs_detectsThrottleAndNeverFlagsIdle() {
         val gfxSample = """
             Total frames rendered: 1200
             Janky frames: 24 (2.00%)
@@ -339,21 +353,46 @@ class CommandScriptsTest {
         assertEquals(5, slow.first)
         assertEquals(2, slow.second)
 
+        assertEquals(
+            "custom",
+            CommandScripts.parseGameMode("com.krafton.bgmilite current mode: custom, available game modes: [standard,custom]")
+        )
+        assertEquals("unknown", CommandScripts.parseGameMode("Package not found"))
+
         val pingSample = "rtt min/avg/max/mdev = 24.1/36.4/49.8/6.2 ms"
         assertEquals(36.4f, CommandScripts.parsePingAvgMs(pingSample)!!, 0.01f)
 
-        val (freqs, maxFreq, throttled) = CommandScripts.parseCpuFreqs("1200000,1400000", "2400000")
-        assertEquals(2, freqs.size)
-        assertEquals(2400000L, maxFreq)
-        assertTrue(throttled)
+        // Idle low scaling_cur_freq with uncapped scaling_max_freq == cpuinfo_max_freq must NOT count as throttled
+        val (idleFreqs, idleMax, idleThrottled) = CommandScripts.parseCpuFreqs(
+            curFreqsRaw = "300000\n300000",
+            scalingMaxRaw = "2400000\n2400000",
+            cpuinfoMaxRaw = "2400000\n2400000"
+        )
+        assertEquals(2, idleFreqs.size)
+        assertEquals(2400000L, idleMax)
+        assertFalse(idleThrottled)
+
+        // Thermal cap: scaling_max_freq capped below 90% of cpuinfo_max_freq IS throttled
+        val (_, _, cappedThrottled) = CommandScripts.parseCpuFreqs(
+            curFreqsRaw = "1400000\n1400000",
+            scalingMaxRaw = "2400000\n1400000",
+            cpuinfoMaxRaw = "2400000\n2400000"
+        )
+        assertTrue(cappedThrottled)
     }
 
     @Test
-    fun analyzeSession_reportsThermalAndPingRootCauses() {
+    fun analyzeSession_reportsThermalAndPingRootCausesAndNonCriticalUiJank() {
+        val normalGamingSnaps = List(4) {
+            TelemetrySnapshot(cpuTempC = 62.0f, skinTempC = 41.0f, thermalLevel = 0, pingMs = 35f, jankyFrames = 0)
+        }
+        val normalReport = CommandScripts.analyzeSession(normalGamingSnaps)
+        assertEquals(0, normalReport.highTempCount)
+
         val snaps = List(4) {
             TelemetrySnapshot(
-                cpuTempC = 46.5f,
-                skinTempC = 43.0f,
+                cpuTempC = 78.5f,
+                skinTempC = 46.0f,
                 thermalLevel = 2,
                 cpuThrottled = true,
                 pingMs = 95f,
@@ -369,6 +408,10 @@ class CommandScriptsTest {
         assertEquals(4, report.highJankCount)
         assertEquals("com.facebook.services", report.topHogName)
         assertNotNull(report.findings.firstOrNull { it.category == "THERMAL THROTTLE" })
+        val uiJankFinding = report.findings.firstOrNull { it.category == "UI-THREAD FRAMES" }
+        assertNotNull(uiJankFinding)
+        assertEquals(FindingSeverity.INFO, uiJankFinding!!.severity)
+        assertTrue(uiJankFinding.summary.contains("UI-thread frames (not game FPS)"))
     }
 
     @Test

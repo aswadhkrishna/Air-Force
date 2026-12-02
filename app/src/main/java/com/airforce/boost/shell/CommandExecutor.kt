@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -237,7 +238,7 @@ class CommandExecutor(private val context: Context) {
 
     suspend fun probeRoot() {
         val hasRoot = withContext(Dispatchers.IO) {
-            val res = runProcess(listOf("su", "-c", "id -u"), timeoutSec = 5)
+            val res = runProcess(listOf("su", "-c", "id -u"), timeoutMs = 5_000L)
             res.isSuccess && res.stdout.trim() == "0"
         }
         _privilegeState.update { it.copy(rootAvailable = hasRoot) }
@@ -280,7 +281,11 @@ class CommandExecutor(private val context: Context) {
         }
     }
 
-    suspend fun exec(command: String, logTag: String? = null): ShellResult = withContext(Dispatchers.IO) {
+    suspend fun exec(
+        command: String,
+        logTag: String? = null,
+        timeoutMs: Long = 15_000L
+    ): ShellResult = withContext(Dispatchers.IO) {
         val priv = _privilegeState.value
         val backend = priv.activeBackend
         val result = when (priv.preferredMode) {
@@ -288,30 +293,33 @@ class CommandExecutor(private val context: Context) {
                 if (!priv.adbConnected) {
                     ShellResult(-1, "", "Direct ADB mode selected, but Wireless/TCP ADB is not connected.")
                 } else {
-                    directAdb.execShell(command)
+                    directAdb.execShell(command, timeoutMs = timeoutMs)
                 }
             }
             ExecutionMode.SHIZUKU -> {
                 if (!priv.shizukuServiceBound) {
                     ShellResult(-1, "", "Shizuku mode selected, but Shizuku shell service is not bound.")
                 } else {
-                    execViaShizuku(command) ?: ShellResult(-1, "", "Shizuku binder service returned null (disconnected).")
+                    withTimeoutOrNull(timeoutMs) {
+                        execViaShizuku(command) ?: ShellResult(-1, "", "Shizuku binder service returned null (disconnected).")
+                    } ?: ShellResult(-1, "", "Shizuku command timed out after ${timeoutMs}ms")
                 }
             }
             ExecutionMode.ROOT -> {
                 if (!priv.rootAvailable) {
                     ShellResult(-1, "", "Root mode selected, but 'su' root access is not available on this device.")
                 } else {
-                    runProcess(listOf("su", "-c", command))
+                    runProcess(listOf("su", "-c", command), timeoutMs = timeoutMs)
                 }
             }
-            ExecutionMode.LOCAL_FALLBACK -> runProcess(listOf("sh", "-c", command))
+            ExecutionMode.LOCAL_FALLBACK -> runProcess(listOf("sh", "-c", command), timeoutMs = timeoutMs)
             ExecutionMode.AUTO -> when (backend) {
-                ExecutionBackend.ADB -> directAdb.execShell(command)
-                ExecutionBackend.SHIZUKU -> execViaShizuku(command)
-                    ?: ShellResult(-1, "", "Shizuku service unbound during execution.")
-                ExecutionBackend.ROOT -> runProcess(listOf("su", "-c", command))
-                ExecutionBackend.LOCAL -> runProcess(listOf("sh", "-c", command))
+                ExecutionBackend.ADB -> directAdb.execShell(command, timeoutMs = timeoutMs)
+                ExecutionBackend.SHIZUKU -> withTimeoutOrNull(timeoutMs) {
+                    execViaShizuku(command) ?: ShellResult(-1, "", "Shizuku service unbound during execution.")
+                } ?: ShellResult(-1, "", "Shizuku command timed out after ${timeoutMs}ms")
+                ExecutionBackend.ROOT -> runProcess(listOf("su", "-c", command), timeoutMs = timeoutMs)
+                ExecutionBackend.LOCAL -> runProcess(listOf("sh", "-c", command), timeoutMs = timeoutMs)
             }
         }
         if (logTag != null) {
@@ -341,7 +349,7 @@ class CommandExecutor(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun runProcess(argv: List<String>, timeoutSec: Long = 12): ShellResult {
+    private fun runProcess(argv: List<String>, timeoutMs: Long = 12_000L): ShellResult {
         return try {
             val process = ProcessBuilder(argv).start()
             val out = StringBuilder()
@@ -356,7 +364,7 @@ class CommandExecutor(private val context: Context) {
                     r.forEachLine { err.appendLine(it) }
                 }
             }
-            val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
+            val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
             if (!finished) process.destroyForcibly()
             t1.join(1000)
             t2.join(1000)

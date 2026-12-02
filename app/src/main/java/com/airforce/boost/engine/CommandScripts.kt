@@ -18,7 +18,54 @@ data class CommandStep(
     val command: String
 )
 
+object TelemetryThresholds {
+    const val CPU_HIGH_TEMP_C = 75f
+    const val CPU_WARM_TEMP_C = 65f
+    const val SKIN_HIGH_TEMP_C = 45f
+    const val SKIN_WARM_TEMP_C = 42f
+    const val HIGH_PING_MS = 80f
+    const val HIGH_UI_JANK_FRAMES = 10
+    const val CPU_THROTTLE_CAP_RATIO_PCT = 90L
+    const val LIGHT_PROBE_INTERVAL_MS = 5_000L
+    const val HEAVY_PROBE_INTERVAL_MS = 30_000L
+    const val PING_TIMEOUT_MS = 1_500L
+    const val PING_HOST = "8.8.8.8"
+}
+
+enum class ThermalSensorType(val mType: Int, val sensorName: String) {
+    CPU(0, "CPU"),
+    GPU(1, "GPU"),
+    BATTERY(2, "BATTERY"),
+    SKIN(3, "SKIN");
+
+    companion object {
+        fun fromNameOrNull(name: String): ThermalSensorType? = when (name.trim().uppercase(Locale.US)) {
+            "CPU" -> CPU
+            "GPU" -> GPU
+            "BATTERY", "BAT" -> BATTERY
+            "SKIN" -> SKIN
+            else -> null
+        }
+    }
+}
+
 object CommandScripts {
+
+    val GPU_LOAD_SYSFS_PATHS = listOf(
+        "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
+        "/sys/class/kgsl/kgsl-3d0/gpubusy",
+        "/sys/kernel/gpu/gpu_busy",
+        "/sys/class/devfreq/13000000.mali/load",
+        "/sys/devices/platform/13000000.mali/utilization",
+        "/sys/class/misc/mali0/device/utilization"
+    )
+
+    val GPU_FREQ_SYSFS_PATHS = listOf(
+        "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq",
+        "/sys/class/kgsl/kgsl-3d0/gpuclk",
+        "/sys/kernel/gpu/gpu_clock",
+        "/sys/class/devfreq/13000000.mali/cur_freq"
+    )
 
     val CPU_HOG_PACKAGES_ON = listOf(
         "com.google.android.youtube",
@@ -408,19 +455,67 @@ object CommandScripts {
         return "am start -n $component || monkey -p $qPkg -c android.intent.category.LAUNCHER 1"
     }
 
+    fun buildSysfsProbeCommand(paths: List<String>): String {
+        val checks = paths.joinToString(" ") { p ->
+            val qp = shellQuote(p)
+            "if [ -r $qp ]; then cat $qp && exit 0; fi;"
+        }
+        return "$checks echo N/A"
+    }
+
+    fun buildSinglePingCommand(host: String = TelemetryThresholds.PING_HOST): String =
+        "ping -c 1 -W 1 ${shellQuote(host)}"
+
     // ─── TELEMETRY & RADIO PARSERS ─────────────────────────────────────────────
 
+    fun parseThermalTemperature(thermalOutput: String, sensorType: ThermalSensorType): Float? =
+        parseThermalTemperatureInternal(thermalOutput, sensorType.mType, sensorType.sensorName)
+
     fun parseThermalTemperature(thermalOutput: String, sensorName: String): Float? {
-        val halIndex = thermalOutput.indexOf("Current temperatures from HAL:")
+        val mapped = ThermalSensorType.fromNameOrNull(sensorName)
+        return parseThermalTemperatureInternal(thermalOutput, mapped?.mType, sensorName)
+    }
+
+    private fun parseThermalTemperatureInternal(
+        thermalOutput: String,
+        mType: Int?,
+        fallbackSensorName: String
+    ): Float? {
+        val halMarker = "Current temperatures from HAL:"
+        val halIndex = thermalOutput.indexOf(halMarker)
         val lines = if (halIndex >= 0) {
-            thermalOutput.substring(halIndex).lines().take(25)
+            thermalOutput.substring(halIndex + halMarker.length)
+                .lines()
+                .dropWhile { it.isBlank() }
+                .takeWhile { line ->
+                    val t = line.trim()
+                    t.isNotEmpty() && !t.startsWith("Current ") && !t.startsWith("Cached ")
+                }
         } else {
             thermalOutput.lines()
         }
-        val nameRegex = Regex("""\bmName=${Regex.escape(sensorName)}\b""")
-        val valueRegex = Regex("""\bmValue=([0-9]+(?:\.[0-9]+)?)""")
-        val matchingLine = lines.firstOrNull { nameRegex.containsMatchIn(it) } ?: return null
-        return valueRegex.find(matchingLine)?.groupValues?.getOrNull(1)?.toFloatOrNull()
+
+        val tempLines = lines.filter { it.contains("Temperature{") || it.contains("mValue=") }
+        val valueRegex = Regex("""\bmValue=([+-]?[0-9]+(?:\.[0-9]+)?)""")
+
+        fun extractValidValue(line: String): Float? {
+            val v = valueRegex.find(line)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: return null
+            return v.takeIf { it in 0f..150f }
+        }
+
+        if (mType != null) {
+            val typeRegex = Regex("""\bmType=$mType\b""")
+            val byType = tempLines.filter { typeRegex.containsMatchIn(it) }
+                .mapNotNull(::extractValidValue)
+                .maxOrNull()
+            if (byType != null) return byType
+        }
+
+        val nameRegex = Regex("""\bmName=([^,}\s]+)""", RegexOption.IGNORE_CASE)
+        return tempLines.filter { line ->
+            val name = nameRegex.find(line)?.groupValues?.getOrNull(1).orEmpty()
+            name.contains(fallbackSensorName, ignoreCase = true)
+        }.mapNotNull(::extractValidValue).maxOrNull()
     }
 
     fun parseThermalLevel(thermalOutput: String): Int {
@@ -479,16 +574,29 @@ object CommandScripts {
         return regex.find(gameListOutput)?.groupValues?.getOrNull(1)?.trim() ?: "unknown"
     }
 
-    fun parseCpuFreqs(freqsRaw: String, maxFreqRaw: String): Triple<List<Long>, Long?, Boolean> {
-        val freqs = freqsRaw.split(',', '\n', ' ')
+    fun parseCpuFreqs(
+        curFreqsRaw: String,
+        scalingMaxRaw: String,
+        cpuinfoMaxRaw: String = ""
+    ): Triple<List<Long>, Long?, Boolean> {
+        val curFreqs = curFreqsRaw.split(',', '\n', ' ')
             .mapNotNull { it.trim().toLongOrNull() }
-        val maxFreq = maxFreqRaw.trim().toLongOrNull()
-        val throttled = if (freqs.isNotEmpty() && maxFreq != null && maxFreq > 0L) {
-            freqs.first() < (maxFreq * 70L / 100L)
+        val scalingMaxFreqs = scalingMaxRaw.split(',', '\n', ' ')
+            .mapNotNull { it.trim().toLongOrNull() }
+        val cpuinfoMaxFreqs = cpuinfoMaxRaw.split(',', '\n', ' ')
+            .mapNotNull { it.trim().toLongOrNull() }
+
+        val displayMax = scalingMaxFreqs.maxOrNull() ?: cpuinfoMaxFreqs.maxOrNull()
+        val throttled = if (scalingMaxFreqs.isNotEmpty() && cpuinfoMaxFreqs.isNotEmpty()) {
+            scalingMaxFreqs.zip(cpuinfoMaxFreqs).any { (scalingMax, cpuinfoMax) ->
+                cpuinfoMax > 0L &&
+                    scalingMax > 0L &&
+                    scalingMax < (cpuinfoMax * TelemetryThresholds.CPU_THROTTLE_CAP_RATIO_PCT / 100L)
+            }
         } else {
             false
         }
-        return Triple(freqs, maxFreq, throttled)
+        return Triple(curFreqs, displayMax, throttled)
     }
 
     fun parseTopCpuHogs(topOutput: String, targetPackage: String): List<CpuHogProcess> {
@@ -640,9 +748,12 @@ object CommandScripts {
         }
 
         val throttleCount = snapshots.count { it.cpuThrottled || it.thermalLevel >= 2 }
-        val highTempCount = snapshots.count { (it.cpuTempC ?: 0f) > 45f || (it.skinTempC ?: 0f) > 42f }
-        val highPingCount = snapshots.count { (it.pingMs ?: 0f) > 80f }
-        val highJankCount = snapshots.count { (it.jankyFrames ?: 0) > 10 }
+        val highTempCount = snapshots.count {
+            (it.cpuTempC ?: 0f) > TelemetryThresholds.CPU_HIGH_TEMP_C ||
+                (it.skinTempC ?: 0f) > TelemetryThresholds.SKIN_HIGH_TEMP_C
+        }
+        val highPingCount = snapshots.count { (it.pingMs ?: 0f) > TelemetryThresholds.HIGH_PING_MS }
+        val highJankCount = snapshots.count { (it.jankyFrames ?: 0) > TelemetryThresholds.HIGH_UI_JANK_FRAMES }
 
         val hogCounts = mutableMapOf<String, Int>()
         snapshots.forEach { snap ->
@@ -666,7 +777,7 @@ object CommandScripts {
             findings += DiagnosticFinding(
                 severity = FindingSeverity.WARNING,
                 category = "HIGH TEMPERATURE",
-                summary = "CPU > 45°C or Skin > 42°C in $highTempCount snapshots",
+                summary = "CPU > ${TelemetryThresholds.CPU_HIGH_TEMP_C.toInt()}°C or Skin > ${TelemetryThresholds.SKIN_HIGH_TEMP_C.toInt()}°C in $highTempCount snapshots",
                 recommendation = "Remove phone case while gaming and ensure Boost thermal profile is active."
             )
         }
@@ -674,16 +785,16 @@ object CommandScripts {
             findings += DiagnosticFinding(
                 severity = FindingSeverity.WARNING,
                 category = "NETWORK LATENCY",
-                summary = "Ping exceeded 80ms in $highPingCount snapshots",
+                summary = "Ping exceeded ${TelemetryThresholds.HIGH_PING_MS.toInt()}ms in $highPingCount snapshots",
                 recommendation = "Enable RadioOff mode + 1.1.1.1 Private DNS and disable WiFi/BLE background scans."
             )
         }
         if (highJankCount > 2) {
             findings += DiagnosticFinding(
-                severity = FindingSeverity.WARNING,
-                category = "FPS JANK",
-                summary = "Janky frames > 10 in $highJankCount snapshots",
-                recommendation = "Freeze background CPU hogs, trim RAM caches, and keep 0.65x downscale active."
+                severity = FindingSeverity.INFO,
+                category = "UI-THREAD FRAMES",
+                summary = "UI-thread frames (not game FPS): janky UI frames > ${TelemetryThresholds.HIGH_UI_JANK_FRAMES} in $highJankCount snapshots",
+                recommendation = "Measures Android HWUI overlay/UI frames only, not UE4 OpenGL/Vulkan game FPS."
             )
         }
         if (topHog != null) {
