@@ -1,5 +1,10 @@
 package com.airforce.boost.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -31,11 +36,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.airforce.boost.engine.TelemetryThresholds
 import com.airforce.boost.model.FindingSeverity
 import com.airforce.boost.ui.AirForceViewModel
 import com.airforce.boost.ui.components.MetricTile
@@ -53,6 +61,12 @@ fun TelemetryScreen(viewModel: AirForceViewModel) {
     val isWatching by viewModel.isWatching.collectAsStateWithLifecycle()
     val report by viewModel.diagnosticReport.collectAsStateWithLifecycle()
     val operationStatus by viewModel.operationStatus.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        viewModel.toggleDiagnosticWatch()
+    }
 
     val thermalColor = when {
         telemetry.thermalLevel >= 3 -> AirForceColors.ThermalCrimson
@@ -98,7 +112,21 @@ fun TelemetryScreen(viewModel: AirForceViewModel) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
-                        onClick = viewModel::toggleDiagnosticWatch,
+                        onClick = {
+                            if (isWatching) {
+                                viewModel.toggleDiagnosticWatch()
+                            } else if (
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                viewModel.toggleDiagnosticWatch()
+                            }
+                        },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -140,7 +168,7 @@ fun TelemetryScreen(viewModel: AirForceViewModel) {
                     ) {
                         Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Reset Jank")
+                        Text("Reset UI Jank")
                     }
 
                     OutlinedButton(
@@ -255,19 +283,23 @@ fun TelemetryScreen(viewModel: AirForceViewModel) {
                 MetricTile(
                     label = "CPU Temp",
                     value = telemetry.cpuTempC?.let { "${it}°C" } ?: "N/A",
-                    accent = if ((telemetry.cpuTempC ?: 0f) > 45f) AirForceColors.ThermalCrimson else AirForceColors.TacticalEmerald,
+                    accent = when {
+                        (telemetry.cpuTempC ?: 0f) > TelemetryThresholds.CPU_HIGH_TEMP_C -> AirForceColors.ThermalCrimson
+                        (telemetry.cpuTempC ?: 0f) > TelemetryThresholds.CPU_WARM_TEMP_C -> AirForceColors.AmberAlert
+                        else -> AirForceColors.TacticalEmerald
+                    },
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
                     label = "Skin Temp",
                     value = telemetry.skinTempC?.let { "${it}°C" } ?: "N/A",
-                    accent = if ((telemetry.skinTempC ?: 0f) > 42f) AirForceColors.AmberAlert else AirForceColors.AfterburnerCyan,
+                    accent = if ((telemetry.skinTempC ?: 0f) > TelemetryThresholds.SKIN_HIGH_TEMP_C) AirForceColors.AmberAlert else AirForceColors.AfterburnerCyan,
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
                     label = "Ping",
                     value = telemetry.pingMs?.let { "${it} ms" } ?: "N/A",
-                    accent = if ((telemetry.pingMs ?: 0f) > 80f) AirForceColors.AmberAlert else AirForceColors.TacticalEmerald,
+                    accent = if ((telemetry.pingMs ?: 0f) > TelemetryThresholds.HIGH_PING_MS) AirForceColors.AmberAlert else AirForceColors.TacticalEmerald,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -291,9 +323,9 @@ fun TelemetryScreen(viewModel: AirForceViewModel) {
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
-                    label = "Janky Frames",
+                    label = "UI-thread frames (not game FPS)",
                     value = telemetry.jankyFrames?.toString() ?: "N/A",
-                    accent = if ((telemetry.jankyFrames ?: 0) > 10) AirForceColors.AmberAlert else AirForceColors.TacticalEmerald,
+                    accent = if ((telemetry.jankyFrames ?: 0) > TelemetryThresholds.HIGH_UI_JANK_FRAMES) AirForceColors.AmberAlert else AirForceColors.TacticalEmerald,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -311,7 +343,7 @@ fun TelemetryScreen(viewModel: AirForceViewModel) {
                     "${if (telemetry.freeRamMb >= 0) "${telemetry.freeRamMb} MB free" else "N/A"} | PSS: ${telemetry.gamePssKb?.let { "${it} KB" } ?: "N/A"}"
                 )
                 TelemetryLine(
-                    "Frames",
+                    "UI-thread frames (not game FPS)",
                     "Total: ${telemetry.totalFrames ?: "N/A"} | Slow UI: ${telemetry.slowUiFrames ?: "N/A"} | Bitmaps: ${telemetry.slowBitmaps ?: "N/A"}"
                 )
                 if (telemetry.cpuFreqsKhz.isNotEmpty()) {

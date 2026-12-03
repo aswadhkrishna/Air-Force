@@ -26,29 +26,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import org.bouncycastle.asn1.x500.X500Name
-import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
-import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
-import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
-import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.EOFException
-import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.math.BigInteger
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import java.security.KeyFactory
-import java.security.KeyPairGenerator
 import java.security.PrivateKey
-import java.security.SecureRandom
 import java.security.cert.Certificate
-import java.security.cert.CertificateFactory
-import java.security.spec.PKCS8EncodedKeySpec
-import java.util.Date
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
@@ -287,15 +274,18 @@ class DirectAdbManager internal constructor(
         }
 
         // Never treat the pairing port as the ADB connection port.
-        val explicitConnectPort = connectPortText.trim().toIntOrNull()?.takeIf { it in 1..65535 && it != port }
-        if (explicitConnectPort != null) {
-            val explicitRes = connectDirect(host, explicitConnectPort.toString())
+        val explicitConnect = connectPortText.trim()
+            .takeIf { it.isNotEmpty() }
+            ?.let { resolveDirectEndpoint(host, it) }
+            ?.takeIf { it.port != port }
+        if (explicitConnect != null) {
+            val explicitRes = connectDirect(explicitConnect.host, explicitConnect.port.toString())
             if (explicitRes.isSuccess) return@withContext explicitRes
             val cause = unwrapException(explicitRes.exceptionOrNull())
             if (cause !is ConnectException && cause !is SocketTimeoutException) {
                 return@withContext prefixPairingSuccessOnConnectFailure("$host:$port", explicitRes)
             }
-            logger("ADB", LogLevel.WARN, "Entered connect port $explicitConnectPort was stale; refreshing mDNS discovery...")
+            logger("ADB", LogLevel.WARN, "Entered connect endpoint ${explicitConnect.host}:${explicitConnect.port} was stale; refreshing mDNS discovery...")
         }
 
         val discoveredPort = _adbState.value.discoveredConnectPort?.takeIf { it in 1..65535 && it != port }
@@ -329,14 +319,14 @@ class DirectAdbManager internal constructor(
     }
 
     suspend fun connectDirect(hostInput: String, portText: String): Result<String> = withContext(Dispatchers.IO) {
-        val host = hostInput.trim().ifEmpty { "127.0.0.1" }
-        val port = portText.trim().toIntOrNull()
-
-        if (port == null || port !in 1..65535) {
-            val msg = "Invalid connect port '$portText'. Enter the Wireless Debugging port (or 5555 for TCP ADB)."
+        val resolved = resolveDirectEndpoint(hostInput, portText)
+        if (resolved == null) {
+            val msg = "Invalid connect target '$portText'. Enter a Wireless Debugging port (e.g. 5555) or IP:port (e.g. 10.76.174.147:35867)."
             failAdbState(msg)
             return@withContext Result.failure(IllegalArgumentException(msg))
         }
+        val host = resolved.host
+        val port = resolved.port
 
         val knownPairingPort = _adbState.value.discoveredPairingPort
         if (knownPairingPort != null && port == knownPairingPort && port != _adbState.value.discoveredConnectPort) {
@@ -714,43 +704,51 @@ class DirectAdbManager internal constructor(
         private val logger: (tag: String, level: LogLevel, message: String) -> Unit
     ) : AdbTransportBackend {
 
-        private val privateKey: PrivateKey
-        private val certificate: Certificate
-        private val manager: AbsAdbConnectionManager
+        private val managerLock = Any()
+        @Volatile
+        private var managerOrNull: AbsAdbConnectionManager? = null
 
-        init {
-            val loadedOrCreated = loadOrCreateKeyPair()
-            privateKey = loadedOrCreated.first
-            certificate = loadedOrCreated.second
-
-            manager = object : AbsAdbConnectionManager() {
-                override fun getPrivateKey(): PrivateKey = privateKey
-                override fun getCertificate(): Certificate = certificate
-                override fun getDeviceName(): String = "AirForce@${Build.MODEL}"
-            }.apply {
-                setApi(Build.VERSION.SDK_INT)
-                setTimeout(12, TimeUnit.SECONDS)
-                setThrowOnUnauthorised(false)
+        private fun getOrCreateManager(): AbsAdbConnectionManager {
+            managerOrNull?.let { return it }
+            return synchronized(managerLock) {
+                managerOrNull ?: run {
+                    val (privateKey, certificate) = AdbKeyStorage(
+                        filesDir = context.filesDir,
+                        logger = logger
+                    ).loadOrCreateKeyPair()
+                    val created = object : AbsAdbConnectionManager() {
+                        override fun getPrivateKey(): PrivateKey = privateKey
+                        override fun getCertificate(): Certificate = certificate
+                        override fun getDeviceName(): String = "AirForce@${Build.MODEL}"
+                    }.apply {
+                        setApi(Build.VERSION.SDK_INT)
+                        setTimeout(12, TimeUnit.SECONDS)
+                        setThrowOnUnauthorised(false)
+                    }
+                    managerOrNull = created
+                    created
+                }
             }
         }
 
         override val isConnected: Boolean
-            get() = manager.isConnected
+            get() = managerOrNull?.isConnected == true
 
         override val hostAddress: String
-            get() = manager.hostAddress
+            get() = managerOrNull?.hostAddress.orEmpty()
 
-        override fun connect(host: String, port: Int): Boolean = manager.connect(host, port)
+        override fun connect(host: String, port: Int): Boolean =
+            getOrCreateManager().connect(host, port)
 
         override fun pair(host: String, port: Int, pairingCode: String): Boolean =
-            manager.pair(host, port, pairingCode)
+            getOrCreateManager().pair(host, port, pairingCode)
 
         override fun disconnect() {
-            manager.disconnect()
+            managerOrNull?.disconnect()
         }
 
         override fun openStream(destination: String): AdbStreamHandle {
-            val stream: AdbStream = manager.openStream(destination)
+            val stream: AdbStream = getOrCreateManager().openStream(destination)
             return object : AdbStreamHandle {
                 override val isClosed: Boolean get() = stream.isClosed
                 override val isPendingClose: Boolean get() = stream.isPendingClose
@@ -759,57 +757,61 @@ class DirectAdbManager internal constructor(
                 override fun close() = stream.close()
             }
         }
-
-        private fun loadOrCreateKeyPair(): Pair<PrivateKey, Certificate> {
-            val keyFile = File(context.filesDir, "adb_private.pk8")
-            val certFile = File(context.filesDir, "adb_cert.der")
-
-            if (keyFile.exists() && certFile.exists()) {
-                val loaded = runCatching {
-                    val kf = KeyFactory.getInstance("RSA")
-                    val priv = kf.generatePrivate(PKCS8EncodedKeySpec(keyFile.readBytes()))
-                    val cf = CertificateFactory.getInstance("X.509")
-                    val cert = cf.generateCertificate(ByteArrayInputStream(certFile.readBytes()))
-                    priv to cert
-                }.onFailure { err ->
-                    logger("ADB", LogLevel.WARN, "Failed to load saved ADB keypair (${err.message}); regenerating.")
-                }.getOrNull()
-                if (loaded != null) return loaded
-            }
-
-            val keyGen = KeyPairGenerator.getInstance("RSA")
-            keyGen.initialize(2048, SecureRandom())
-            val kp = keyGen.generateKeyPair()
-
-            val subject = X500Name("CN=AirForce,O=AirForceBoost")
-            val notBefore = Date(System.currentTimeMillis() - 86_400_000L)
-            val notAfter = Date(System.currentTimeMillis() + 3650L * 86_400_000L)
-            val serial = BigInteger(64, SecureRandom()).abs().max(BigInteger.ONE)
-
-            val builder = JcaX509v3CertificateBuilder(
-                subject,
-                serial,
-                notBefore,
-                notAfter,
-                subject,
-                kp.public
-            )
-            val signer = JcaContentSignerBuilder("SHA256withRSA").build(kp.private)
-            val cert = JcaX509CertificateConverter().getCertificate(builder.build(signer))
-
-            runCatching {
-                keyFile.writeBytes(kp.private.encoded)
-                certFile.writeBytes(cert.encoded)
-            }.onFailure { err ->
-                logger("ADB", LogLevel.WARN, "Could not persist ADB keypair to filesDir: ${err.message}")
-            }
-
-            return kp.private to cert
-        }
     }
+
+    internal data class ResolvedEndpoint(
+        val host: String,
+        val port: Int
+    )
 
     companion object {
         const val EXPECTED_ADB_SHELL_UID = 2000
         private const val DISCOVERY_TIMEOUT_MS = 6_000L
+
+        internal fun parseHostAndPort(raw: String): Pair<String, Int>? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val hostPart: String
+            val portPart: String
+            if (trimmed.startsWith("[")) {
+                val closeIdx = trimmed.indexOf(']')
+                if (closeIdx <= 1 || closeIdx + 1 >= trimmed.length || trimmed[closeIdx + 1] != ':') {
+                    return null
+                }
+                hostPart = trimmed.substring(1, closeIdx).trim()
+                portPart = trimmed.substring(closeIdx + 2).trim()
+            } else {
+                val firstColon = trimmed.indexOf(':')
+                val lastColon = trimmed.lastIndexOf(':')
+                if (firstColon <= 0 || firstColon != lastColon) {
+                    return null
+                }
+                hostPart = trimmed.substring(0, firstColon).trim()
+                portPart = trimmed.substring(firstColon + 1).trim()
+            }
+            if (hostPart.isEmpty() || hostPart.any { it.isWhitespace() }) return null
+            val port = portPart.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            return hostPart to port
+        }
+
+        internal fun resolveDirectEndpoint(hostInput: String, portOrEndpointText: String): ResolvedEndpoint? {
+            val trimmedTarget = portOrEndpointText.trim()
+            val trimmedHost = hostInput.trim()
+            val hostFromHostField = parseHostAndPort(trimmedHost)?.first ?: trimmedHost
+
+            if (trimmedTarget.isEmpty()) {
+                val parsedHostField = parseHostAndPort(trimmedHost) ?: return null
+                return ResolvedEndpoint(parsedHostField.first, parsedHostField.second)
+            }
+
+            val parsedTarget = parseHostAndPort(trimmedTarget)
+            if (parsedTarget != null) {
+                return ResolvedEndpoint(parsedTarget.first, parsedTarget.second)
+            }
+
+            val port = trimmedTarget.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            val host = hostFromHostField.ifEmpty { "127.0.0.1" }
+            return ResolvedEndpoint(host, port)
+        }
     }
 }

@@ -39,10 +39,10 @@ data class AdbEndpointFormState(
     }
 
     fun withConnectPortChanged(raw: String): AdbEndpointFormState {
-        val digits = raw.filter { it.isDigit() }
+        val cleaned = raw.replace("\n", "").replace("\r", "")
         return copy(
-            connectPortInput = digits,
-            connectPortManualOverride = digits.isNotEmpty()
+            connectPortInput = cleaned,
+            connectPortManualOverride = cleaned.isNotBlank()
         )
     }
 

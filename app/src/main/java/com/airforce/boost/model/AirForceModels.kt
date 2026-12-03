@@ -61,6 +61,9 @@ data class PrivilegeState(
 
     val isPrivileged: Boolean
         get() = activeBackend != ExecutionBackend.LOCAL
+
+    val isRootBackend: Boolean
+        get() = activeBackend == ExecutionBackend.ROOT
 }
 
 data class OperationStatus(
@@ -96,15 +99,81 @@ data class BoostConfig(
     val gameModeDownscale: Boolean = true,
     val zeroLatencyTouch: Boolean = true,
     val networkDnsFix: Boolean = true,
+    val cloudflarePrivateDns: Boolean = false,
     val blockHeadsUp: Boolean = true,
     val btAudioOptimize: Boolean = true,
     val dozeWhitelist: Boolean = true,
-    val surfaceFlingerTweaks: Boolean = true,
-    val freezeCpuHogs: Boolean = true,
+    val freezeCpuHogs: Boolean = false,
     val audioHalFix: Boolean = true,
     val ramCleanup: Boolean = true,
-    val autoRadioOffOnBoost: Boolean = true,
+    val rootVmTweaks: Boolean = false,
+    val autoRadioOffOnBoost: Boolean = false,
     val coolDownBatterySaver: Boolean = true
+)
+
+data class BoostSnapshot(
+    val targetPackage: String = "",
+    val lowPower: String? = null,
+    val peakRefreshRate: String? = null,
+    val minRefreshRate: String? = null,
+    val gameMode: String? = null,
+    val windowAnimationScale: String? = null,
+    val transitionAnimationScale: String? = null,
+    val animatorDurationScale: String? = null,
+    val tapDurationThreshold: String? = null,
+    val touchBlockingPeriod: String? = null,
+    val wifiScanAlwaysEnabled: String? = null,
+    val wifiPowerSave: String? = null,
+    val privateDnsMode: String? = null,
+    val privateDnsSpecifier: String? = null,
+    val headsUpNotificationsEnabled: String? = null,
+    val bleScanAlwaysEnabled: String? = null,
+    val bluetoothDisableAbsoluteVolume: String? = null,
+    val vivoSpatializerMode: String? = null,
+    val audioPreferenceState: String? = null,
+    val a2dpHdCodecEnable: String? = null,
+    val wasDeviceIdleWhitelisted: Boolean? = null,
+    val standbyBucket: String? = null,
+    val muteStreamsAffected: String? = null,
+    val soundEffectsEnabled: String? = null,
+    val dtmfTone: String? = null,
+    val lockscreenSoundsEnabled: String? = null,
+    val hapticFeedbackEnabled: String? = null,
+    val vibrateOnTouch: String? = null,
+    val restrictedNetworkingMode: String? = null,
+    val vmSwappiness: String? = null,
+    val vmMinFreeKbytes: String? = null
+) {
+    companion object {
+        const val UNSET = "__AF_UNSET__"
+    }
+}
+
+data class RadioSnapshot(
+    val mobileDataOn: Boolean? = null,
+    val wifiOn: Boolean? = null,
+    val wifiWasPreserved: Boolean = false,
+    val bluetoothOn: Boolean? = null,
+    val btWasKeptOn: Boolean = false,
+    val nfcOn: Boolean? = null,
+    val locationMode: String? = null,
+    val locationGlobalKillSwitch: String? = null,
+    val wifiScanAlwaysEnabled: String? = null,
+    val wifiWakeupEnabled: String? = null,
+    val bleScanAlwaysEnabled: String? = null,
+    val bluetoothDisableAbsoluteVolume: String? = null
+)
+
+enum class BtConnectionDetection {
+    DISCONNECTED,
+    CONNECTED,
+    UNCERTAIN
+}
+
+data class DirtyRestoreState(
+    val boostDirty: Boolean = false,
+    val radioOffDirty: Boolean = false,
+    val showBanner: Boolean = false
 )
 
 data class RadioStatus(
@@ -114,6 +183,7 @@ data class RadioStatus(
     val locationOn: Boolean = false,
     val btDeviceName: String? = null,
     val btConnected: Boolean = false,
+    val btDetection: BtConnectionDetection = BtConnectionDetection.UNCERTAIN,
     val lastUpdatedMs: Long = 0L,
     val probeErrors: List<String> = emptyList()
 )

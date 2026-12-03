@@ -1,11 +1,15 @@
 package com.airforce.boost.engine
 
 import com.airforce.boost.model.BoostConfig
+import com.airforce.boost.model.BoostSnapshot
+import com.airforce.boost.model.BtConnectionDetection
 import com.airforce.boost.model.CpuHogProcess
 import com.airforce.boost.model.DiagnosticFinding
 import com.airforce.boost.model.DiagnosticReport
 import com.airforce.boost.model.FindingSeverity
+import com.airforce.boost.model.RadioSnapshot
 import com.airforce.boost.model.RadioStatus
+import com.airforce.boost.model.ShellResult
 import com.airforce.boost.model.TelemetrySnapshot
 import java.util.Locale
 
@@ -14,7 +18,54 @@ data class CommandStep(
     val command: String
 )
 
+object TelemetryThresholds {
+    const val CPU_HIGH_TEMP_C = 75f
+    const val CPU_WARM_TEMP_C = 65f
+    const val SKIN_HIGH_TEMP_C = 45f
+    const val SKIN_WARM_TEMP_C = 42f
+    const val HIGH_PING_MS = 80f
+    const val HIGH_UI_JANK_FRAMES = 10
+    const val CPU_THROTTLE_CAP_RATIO_PCT = 90L
+    const val LIGHT_PROBE_INTERVAL_MS = 5_000L
+    const val HEAVY_PROBE_INTERVAL_MS = 30_000L
+    const val PING_TIMEOUT_MS = 1_500L
+    const val PING_HOST = "8.8.8.8"
+}
+
+enum class ThermalSensorType(val mType: Int, val sensorName: String) {
+    CPU(0, "CPU"),
+    GPU(1, "GPU"),
+    BATTERY(2, "BATTERY"),
+    SKIN(3, "SKIN");
+
+    companion object {
+        fun fromNameOrNull(name: String): ThermalSensorType? = when (name.trim().uppercase(Locale.US)) {
+            "CPU" -> CPU
+            "GPU" -> GPU
+            "BATTERY", "BAT" -> BATTERY
+            "SKIN" -> SKIN
+            else -> null
+        }
+    }
+}
+
 object CommandScripts {
+
+    val GPU_LOAD_SYSFS_PATHS = listOf(
+        "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
+        "/sys/class/kgsl/kgsl-3d0/gpubusy",
+        "/sys/kernel/gpu/gpu_busy",
+        "/sys/class/devfreq/13000000.mali/load",
+        "/sys/devices/platform/13000000.mali/utilization",
+        "/sys/class/misc/mali0/device/utilization"
+    )
+
+    val GPU_FREQ_SYSFS_PATHS = listOf(
+        "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq",
+        "/sys/class/kgsl/kgsl-3d0/gpuclk",
+        "/sys/kernel/gpu/gpu_clock",
+        "/sys/class/devfreq/13000000.mali/cur_freq"
+    )
 
     val CPU_HOG_PACKAGES_ON = listOf(
         "com.google.android.youtube",
@@ -38,8 +89,12 @@ object CommandScripts {
         return cleaned.ifEmpty { fallback }
     }
 
+    fun shellQuote(value: String): String =
+        "'" + value.replace("'", "'\\''") + "'"
+
     fun buildBoostOnSteps(config: BoostConfig, isRoot: Boolean): List<CommandStep> {
         val pkg = sanitizeIdentifier(config.targetPackage, "com.krafton.bgmilite")
+        val qPkg = shellQuote(pkg)
         val steps = mutableListOf<CommandStep>()
 
         steps += CommandStep(
@@ -50,30 +105,44 @@ object CommandScripts {
         if (config.lockRefreshRate) {
             val hz = String.format(Locale.US, "%.1f", config.refreshRateHz)
             steps += CommandStep(
-                "Lock screen refresh rate to ${config.refreshRateHz.toInt()}Hz",
-                "settings put system peak_refresh_rate $hz && settings put system min_refresh_rate $hz"
+                "Lock peak refresh rate to ${config.refreshRateHz.toInt()}Hz",
+                "settings put system peak_refresh_rate $hz"
+            )
+            steps += CommandStep(
+                "Lock min refresh rate to ${config.refreshRateHz.toInt()}Hz",
+                "settings put system min_refresh_rate $hz"
             )
         }
 
         if (config.gameModeDownscale) {
             val scale = String.format(Locale.US, "%.2f", config.downscaleFactor)
             steps += CommandStep(
-                "Apply ${scale}x downscale & ${config.targetFps} FPS game mode",
-                "cmd game set --downscale $scale --fps ${config.targetFps} $pkg && cmd game mode custom $pkg"
+                "Set ${scale}x downscale & ${config.targetFps} FPS intervention",
+                "cmd game set --downscale $scale --fps ${config.targetFps} $qPkg"
+            )
+            steps += CommandStep(
+                "Activate custom game mode for $pkg",
+                "cmd game mode custom $qPkg"
             )
         }
 
         if (config.zeroLatencyTouch) {
-            steps += CommandStep(
-                "Zero latency touch & 0.0x animations",
-                "settings put global window_animation_scale 0.0 && settings put global transition_animation_scale 0.0 && settings put global animator_duration_scale 0.0 && settings put secure tap_duration_threshold 0 && settings put secure touch_blocking_period 0"
-            )
+            steps += CommandStep("Set window animation scale to 0.0x", "settings put global window_animation_scale 0.0")
+            steps += CommandStep("Set transition animation scale to 0.0x", "settings put global transition_animation_scale 0.0")
+            steps += CommandStep("Set animator duration scale to 0.0x", "settings put global animator_duration_scale 0.0")
+            steps += CommandStep("Set tap duration threshold to 0", "settings put secure tap_duration_threshold 0")
+            steps += CommandStep("Set touch blocking period to 0", "settings put secure touch_blocking_period 0")
         }
 
         if (config.networkDnsFix) {
+            steps += CommandStep("Disable WiFi background scan", "settings put global wifi_scan_always_enabled 0")
+            steps += CommandStep("Disable WiFi power save", "settings put global wifi_power_save 0")
+        }
+
+        if (config.cloudflarePrivateDns) {
             steps += CommandStep(
-                "Disable WiFi background scan & set 1.1.1.1 Private DNS",
-                "settings put global wifi_scan_always_enabled 0 && settings put global wifi_power_save 0 && settings put global private_dns_mode hostname && settings put global private_dns_specifier one.one.one.one"
+                "Set 1.1.1.1 Cloudflare Private DNS",
+                "settings put global private_dns_specifier one.one.one.one && settings put global private_dns_mode hostname"
             )
         }
 
@@ -85,225 +154,366 @@ object CommandScripts {
         }
 
         if (config.btAudioOptimize) {
-            steps += CommandStep(
-                "Optimize Bluetooth & low-latency audio stack",
-                "settings put global ble_scan_always_enabled 0 && settings put global bluetooth_disable_absolute_volume 0 && settings put secure vivo_spatializer_mode 0 && settings put system audio_preference_state false && settings put global is_a2dp_hd_codec_list_enable_for_bt 1"
-            )
+            steps += CommandStep("Disable BLE background scan", "settings put global ble_scan_always_enabled 0")
+            steps += CommandStep("Disable BT absolute volume override", "settings put global bluetooth_disable_absolute_volume 0")
+            steps += CommandStep("Disable Vivo audio spatializer", "settings put secure vivo_spatializer_mode 0")
+            steps += CommandStep("Disable audio preference state", "settings put system audio_preference_state false")
+            steps += CommandStep("Enable A2DP HD codec list for BT", "settings put global is_a2dp_hd_codec_list_enable_for_bt 1")
         }
 
         if (config.dozeWhitelist) {
             steps += CommandStep(
-                "Bypass Doze & lock $pkg to active standby",
-                "dumpsys deviceidle whitelist +$pkg && am set-standby-bucket $pkg active"
+                "Whitelist $pkg from Doze",
+                "dumpsys deviceidle whitelist ${shellQuote("+$pkg")}"
             )
-        }
-
-        if (config.surfaceFlingerTweaks) {
             steps += CommandStep(
-                "Optimize SurfaceFlinger & graphics composer",
-                "setprop debug.sf.latch_unsignaled 0 && setprop debug.sf.hw 1 && setprop debug.enabletr 1"
+                "Lock $pkg to active standby bucket",
+                "am set-standby-bucket $qPkg active"
             )
         }
 
         if (config.freezeCpuHogs) {
-            val killCmds = CPU_HOG_PACKAGES_ON.joinToString("; ") { "am kill $it" }
-            steps += CommandStep(
-                "Freeze CPU hogs (Sync, GMS, Assistant & social apps)",
-                "content call --uri content://com.android.sync/settings --method set_sync_automatically --extra value:b:0; " +
-                    "settings put global auto_time 0 && " +
-                    "am kill com.google.android.gms; " +
-                    "am kill com.google.android.gms.unstable; " +
-                    "am kill com.google.android.gms.persistent; " +
-                    "am force-stop com.google.android.googlequicksearchbox; " +
-                    "settings put secure assistant com.google.android.googlequicksearchbox/.; " +
-                    killCmds
-            )
+            steps += CommandStep("Trim GMS core background worker", "am kill com.google.android.gms")
+            steps += CommandStep("Trim GMS unstable worker", "am kill com.google.android.gms.unstable")
+            steps += CommandStep("Trim GMS persistent worker", "am kill com.google.android.gms.persistent")
+            steps += CommandStep("Force-stop Google App", "am force-stop com.google.android.googlequicksearchbox")
+            CPU_HOG_PACKAGES_ON.forEach { hogPkg ->
+                steps += CommandStep("Kill background hog $hogPkg", "am kill ${shellQuote(hogPkg)}")
+            }
         }
 
         if (config.audioHalFix) {
-            steps += CommandStep(
-                "Fix Audio HAL CPU overload (robotic sound fix)",
-                "settings put system mute_streams_affected 0 && " +
-                    "settings put system sound_effects_enabled 0 && " +
-                    "settings put system dtmf_tone 0 && " +
-                    "settings put system lockscreen_sounds_enabled 0 && " +
-                    "settings put system haptic_feedback_enabled 0 && " +
-                    "settings put system vibrate_on_touch 0"
-            )
+            steps += CommandStep("Disable mute_streams_affected", "settings put system mute_streams_affected 0")
+            steps += CommandStep("Disable touch sound effects", "settings put system sound_effects_enabled 0")
+            steps += CommandStep("Disable DTMF dial tones", "settings put system dtmf_tone 0")
+            steps += CommandStep("Disable lockscreen sounds", "settings put system lockscreen_sounds_enabled 0")
+            steps += CommandStep("Disable haptic feedback", "settings put system haptic_feedback_enabled 0")
+            steps += CommandStep("Disable vibrate on touch", "settings put system vibrate_on_touch 0")
         }
 
         if (config.ramCleanup) {
-            val baseRamCmd = "settings put global cached_apps_freezer enabled && " +
-                "settings put global restricted_networking_mode 0 && " +
-                "pm trim-caches 512M"
-            val fullRamCmd = if (isRoot) {
-                "$baseRamCmd && sync && echo 3 > /proc/sys/vm/drop_caches && echo 8192 > /proc/sys/vm/min_free_kbytes && echo 20 > /proc/sys/vm/swappiness"
-            } else {
-                baseRamCmd
-            }
-            steps += CommandStep(
-                if (isRoot) "Trim caches & apply root kernel VM tweaks" else "Trim caches & enable cached-apps freezer",
-                fullRamCmd
-            )
+            steps += CommandStep("Disable restricted networking mode", "settings put global restricted_networking_mode 0")
+            steps += CommandStep("Trim 512MB app caches", "pm trim-caches 512M")
+        }
+
+        if (isRoot && config.rootVmTweaks) {
+            steps += CommandStep("Set kernel min_free_kbytes=8192 (root)", "echo 8192 > /proc/sys/vm/min_free_kbytes")
+            steps += CommandStep("Set kernel swappiness=20 (root)", "echo 20 > /proc/sys/vm/swappiness")
         }
 
         return steps
     }
 
-    fun buildBoostOffSteps(config: BoostConfig, isRoot: Boolean): List<CommandStep> {
-        val pkg = sanitizeIdentifier(config.targetPackage, "com.krafton.bgmilite")
-        val killCmds = CPU_HOG_PACKAGES_OFF.joinToString("; ") { "am kill $it" }
-        val steps = mutableListOf(
-            CommandStep(
-                "Restore account auto-sync & trim heavy tasks",
-                "$killCmds; content call --uri content://com.android.sync/settings --method set_sync_automatically --extra value:b:1; settings put global auto_time 1"
-            )
-        )
+    private fun buildRestoreSettingStep(
+        label: String,
+        namespace: String,
+        key: String,
+        saved: String?
+    ): CommandStep? {
+        if (saved == null) return null
+        val cmd = if (saved == BoostSnapshot.UNSET) {
+            "settings delete $namespace $key"
+        } else {
+            "settings put $namespace $key ${shellQuote(saved)}"
+        }
+        return CommandStep(label, cmd)
+    }
 
-        if (isRoot) {
-            steps += CommandStep(
-                "Restore default kernel VM swappiness",
-                "echo 60 > /proc/sys/vm/swappiness && echo 4096 > /proc/sys/vm/min_free_kbytes"
-            )
+    fun buildBoostOffSteps(
+        config: BoostConfig,
+        isRoot: Boolean,
+        snapshot: BoostSnapshot = BoostSnapshot()
+    ): List<CommandStep> {
+        val pkg = sanitizeIdentifier(snapshot.targetPackage.ifBlank { config.targetPackage }, "com.krafton.bgmilite")
+        val qPkg = shellQuote(pkg)
+        val steps = mutableListOf<CommandStep>()
+
+        CPU_HOG_PACKAGES_OFF.forEach { hogPkg ->
+            steps += CommandStep("Trim background app $hogPkg", "am kill ${shellQuote(hogPkg)}")
         }
 
-        steps += CommandStep(
-            "Restore Assistant, system sounds & haptics",
-            "settings put secure assistant com.google.android.googlequicksearchbox/com.google.android.voiceinteract.GsaVoiceInteractionService; " +
-                "settings put system sound_effects_enabled 1 && " +
-                "settings put system dtmf_tone 1 && " +
-                "settings put system lockscreen_sounds_enabled 1 && " +
-                "settings put system haptic_feedback_enabled 1 && " +
-                "settings put system vibrate_on_touch 1"
-        )
+        if (isRoot) {
+            snapshot.vmSwappiness?.takeIf { it.isNotBlank() && it != BoostSnapshot.UNSET && it.all(Char::isDigit) }?.let {
+                steps += CommandStep("Restore kernel swappiness=$it (root)", "echo $it > /proc/sys/vm/swappiness")
+            }
+            snapshot.vmMinFreeKbytes?.takeIf { it.isNotBlank() && it != BoostSnapshot.UNSET && it.all(Char::isDigit) }?.let {
+                steps += CommandStep("Restore kernel min_free_kbytes=$it (root)", "echo $it > /proc/sys/vm/min_free_kbytes")
+            }
+        }
+
+        listOfNotNull(
+            buildRestoreSettingStep("Restore mute_streams_affected", "system", "mute_streams_affected", snapshot.muteStreamsAffected),
+            buildRestoreSettingStep("Restore sound_effects_enabled", "system", "sound_effects_enabled", snapshot.soundEffectsEnabled),
+            buildRestoreSettingStep("Restore dtmf_tone", "system", "dtmf_tone", snapshot.dtmfTone),
+            buildRestoreSettingStep("Restore lockscreen_sounds_enabled", "system", "lockscreen_sounds_enabled", snapshot.lockscreenSoundsEnabled),
+            buildRestoreSettingStep("Restore haptic_feedback_enabled", "system", "haptic_feedback_enabled", snapshot.hapticFeedbackEnabled),
+            buildRestoreSettingStep("Restore vibrate_on_touch", "system", "vibrate_on_touch", snapshot.vibrateOnTouch)
+        ).forEach { steps += it }
 
         if (config.coolDownBatterySaver) {
             steps += CommandStep(
                 "Engage Battery Saver for rapid thermal cool-down",
                 "settings put global low_power 1"
             )
+        } else {
+            buildRestoreSettingStep("Restore saved Low Power mode", "global", "low_power", snapshot.lowPower)?.let {
+                steps += it
+            }
         }
 
-        steps += CommandStep(
-            "Restore 90Hz display & standard game mode",
-            "settings put system peak_refresh_rate 90.0 && settings put system min_refresh_rate 60.0 && cmd game mode standard $pkg"
-        )
+        buildRestoreSettingStep("Restore peak_refresh_rate", "system", "peak_refresh_rate", snapshot.peakRefreshRate)?.let {
+            steps += it
+        }
+        buildRestoreSettingStep("Restore min_refresh_rate", "system", "min_refresh_rate", snapshot.minRefreshRate)?.let {
+            steps += it
+        }
+        if (snapshot.gameMode != null) {
+            steps += CommandStep("Reset game mode interventions for $pkg", "cmd game reset $qPkg")
+            if (snapshot.gameMode in setOf("standard", "performance", "battery", "custom")) {
+                steps += CommandStep(
+                    "Restore game mode (${snapshot.gameMode}) for $pkg",
+                    "cmd game mode ${shellQuote(snapshot.gameMode)} $qPkg"
+                )
+            }
+        }
 
-        steps += CommandStep(
-            "Restore 1.0x animations, WiFi scan & opportunistic DNS",
-            "settings put global window_animation_scale 1.0 && settings put global transition_animation_scale 1.0 && settings put global animator_duration_scale 1.0 && " +
-                "settings put global wifi_scan_always_enabled 1 && settings put global wifi_power_save 120 && settings put global private_dns_mode opportunistic"
-        )
+        listOfNotNull(
+            buildRestoreSettingStep("Restore window_animation_scale", "global", "window_animation_scale", snapshot.windowAnimationScale),
+            buildRestoreSettingStep("Restore transition_animation_scale", "global", "transition_animation_scale", snapshot.transitionAnimationScale),
+            buildRestoreSettingStep("Restore animator_duration_scale", "global", "animator_duration_scale", snapshot.animatorDurationScale),
+            buildRestoreSettingStep("Restore tap_duration_threshold", "secure", "tap_duration_threshold", snapshot.tapDurationThreshold),
+            buildRestoreSettingStep("Restore touch_blocking_period", "secure", "touch_blocking_period", snapshot.touchBlockingPeriod),
+            buildRestoreSettingStep("Restore wifi_scan_always_enabled", "global", "wifi_scan_always_enabled", snapshot.wifiScanAlwaysEnabled),
+            buildRestoreSettingStep("Restore wifi_power_save", "global", "wifi_power_save", snapshot.wifiPowerSave),
+            buildRestoreSettingStep("Restore private_dns_specifier", "global", "private_dns_specifier", snapshot.privateDnsSpecifier),
+            buildRestoreSettingStep("Restore private_dns_mode", "global", "private_dns_mode", snapshot.privateDnsMode),
+            buildRestoreSettingStep("Restore heads_up_notifications_enabled", "global", "heads_up_notifications_enabled", snapshot.headsUpNotificationsEnabled),
+            buildRestoreSettingStep("Restore ble_scan_always_enabled", "global", "ble_scan_always_enabled", snapshot.bleScanAlwaysEnabled),
+            buildRestoreSettingStep("Restore bluetooth_disable_absolute_volume", "global", "bluetooth_disable_absolute_volume", snapshot.bluetoothDisableAbsoluteVolume),
+            buildRestoreSettingStep("Restore vivo_spatializer_mode", "secure", "vivo_spatializer_mode", snapshot.vivoSpatializerMode),
+            buildRestoreSettingStep("Restore audio_preference_state", "system", "audio_preference_state", snapshot.audioPreferenceState),
+            buildRestoreSettingStep("Restore is_a2dp_hd_codec_list_enable_for_bt", "global", "is_a2dp_hd_codec_list_enable_for_bt", snapshot.a2dpHdCodecEnable),
+            buildRestoreSettingStep("Restore restricted_networking_mode", "global", "restricted_networking_mode", snapshot.restrictedNetworkingMode)
+        ).forEach { steps += it }
 
-        steps += CommandStep(
-            "Restore notification banners, BLE scan & Doze whitelist",
-            "settings put global heads_up_notifications_enabled 1 && settings put global ble_scan_always_enabled 1 && settings put global bluetooth_disable_absolute_volume 0 && " +
-                "settings put secure vivo_spatializer_mode 1 && settings put system audio_preference_state true && settings put global is_a2dp_hd_codec_list_enable_for_bt 1 && " +
-                "dumpsys deviceidle whitelist -$pkg"
-        )
+        if (snapshot.wasDeviceIdleWhitelisted == false) {
+            steps += CommandStep(
+                "Remove $pkg from Doze whitelist",
+                "dumpsys deviceidle whitelist ${shellQuote("-$pkg")}"
+            )
+        }
+        snapshot.standbyBucket?.takeIf { it.isNotBlank() && it != BoostSnapshot.UNSET }?.let { bucket ->
+            steps += CommandStep(
+                "Restore standby bucket ($bucket) for $pkg",
+                "am set-standby-bucket $qPkg ${shellQuote(bucket)}"
+            )
+        }
 
         return steps
     }
 
-    fun buildRadioOffOnSteps(btConnected: Boolean, preserveWifi: Boolean = false): List<CommandStep> {
-        val btStep = if (!btConnected) {
-            CommandStep(
-                "Bluetooth OFF (no active headset detected)",
-                "svc bluetooth disable && settings put global bluetooth_on 0"
-            )
-        } else {
-            CommandStep(
-                "Keep Bluetooth ON & disable BLE background scan",
-                "settings put global ble_scan_always_enabled 0 && settings put global bluetooth_disable_absolute_volume 0"
-            )
-        }
+    fun buildRadioOffOnSteps(
+        btConnected: Boolean,
+        preserveWifi: Boolean = false,
+        mobileDataOn: Boolean = true,
+        btDetection: BtConnectionDetection = if (btConnected) BtConnectionDetection.CONNECTED else BtConnectionDetection.DISCONNECTED,
+        bluetoothOn: Boolean = true
+    ): List<CommandStep> {
+        val steps = mutableListOf<CommandStep>()
 
-        val wifiStep = if (preserveWifi) {
-            CommandStep(
-                "Keep WiFi ON for Wireless ADB & disable background scan",
-                "settings put global wifi_scan_always_enabled 0 && settings put global wifi_wakeup_enabled 0"
-            )
-        } else {
-            CommandStep(
-                "Turn WiFi OFF (eliminate 2.4/5GHz radio interference)",
-                "svc wifi disable && settings put global wifi_on 0 && settings put global wifi_scan_always_enabled 0"
-            )
-        }
-
-        return listOf(
-            CommandStep(
+        if (mobileDataOn) {
+            steps += CommandStep(
                 "Keep Mobile Data ON explicitly",
                 "svc data enable && settings put global mobile_data 1"
-            ),
-            wifiStep,
-            btStep,
-            CommandStep(
-                "Turn NFC OFF",
-                "svc nfc disable"
-            ),
-            CommandStep(
-                "Disable GPS/Location background scanning",
-                "settings put secure location_mode 0 && settings put global location_global_kill_switch 1"
-            ),
-            CommandStep(
-                "Lock mobile radio tower & disable P2P wakeup scan",
-                "settings put global preferred_network_mode 0 && " +
-                    "settings put global cds_mode 0 && " +
-                    "settings put global always_on_vpn_lockdown 0 && " +
-                    "settings put global wifi_p2p_pending_factory_reset 0 && " +
-                    "settings put global wifi_wakeup_enabled 0"
-            )
-        )
-    }
-
-    fun buildRadioOffOffSteps(restoreWifi: Boolean = true): List<CommandStep> {
-        val wifiRestoreStep = if (restoreWifi) {
-            CommandStep(
-                "Restore WiFi & background scan",
-                "svc wifi enable && settings put global wifi_on 1 && settings put global wifi_scan_always_enabled 1"
-            )
-        } else {
-            CommandStep(
-                "Restore WiFi background scan",
-                "settings put global wifi_scan_always_enabled 1"
             )
         }
-        return listOf(
-            wifiRestoreStep,
-            CommandStep(
-                "Restore Bluetooth & BLE scan",
-                "svc bluetooth enable && settings put global bluetooth_on 1 && settings put global ble_scan_always_enabled 1"
-            ),
-            CommandStep(
-                "Restore NFC & GPS high-accuracy mode",
-                "svc nfc enable && settings put secure location_mode 3 && settings put global location_global_kill_switch 0"
-            ),
-            CommandStep(
-                "Restore automatic mobile network mode & WiFi wakeup",
-                "settings put global preferred_network_mode 9 && settings put global wifi_wakeup_enabled 1"
-            )
-        )
+
+        if (preserveWifi) {
+            steps += CommandStep("Disable WiFi background scan (keep WiFi ON)", "settings put global wifi_scan_always_enabled 0")
+            steps += CommandStep("Disable WiFi wakeup", "settings put global wifi_wakeup_enabled 0")
+        } else {
+            steps += CommandStep("Turn WiFi OFF", "svc wifi disable && settings put global wifi_on 0")
+            steps += CommandStep("Disable WiFi background scan", "settings put global wifi_scan_always_enabled 0")
+            steps += CommandStep("Disable WiFi wakeup", "settings put global wifi_wakeup_enabled 0")
+        }
+
+        if (bluetoothOn) {
+            if (btDetection == BtConnectionDetection.DISCONNECTED && !btConnected) {
+                steps += CommandStep("Bluetooth OFF (clearly disconnected)", "svc bluetooth disable && settings put global bluetooth_on 0")
+            } else {
+                steps += CommandStep("Disable BLE background scan (keep BT ON)", "settings put global ble_scan_always_enabled 0")
+                steps += CommandStep("Disable BT absolute volume override", "settings put global bluetooth_disable_absolute_volume 0")
+            }
+        }
+
+        steps += CommandStep("Turn NFC OFF", "svc nfc disable")
+        steps += CommandStep("Disable Location mode", "settings put secure location_mode 0")
+        steps += CommandStep("Enable location global kill switch", "settings put global location_global_kill_switch 1")
+
+        return steps
+    }
+
+    fun buildRadioOffOffSteps(snapshot: RadioSnapshot = RadioSnapshot()): List<CommandStep> {
+        val steps = mutableListOf<CommandStep>()
+
+        if (snapshot.wifiOn == true && !snapshot.wifiWasPreserved) {
+            steps += CommandStep("Restore WiFi ON", "svc wifi enable && settings put global wifi_on 1")
+        }
+        buildRestoreSettingStep("Restore wifi_scan_always_enabled", "global", "wifi_scan_always_enabled", snapshot.wifiScanAlwaysEnabled)?.let {
+            steps += it
+        }
+        buildRestoreSettingStep("Restore wifi_wakeup_enabled", "global", "wifi_wakeup_enabled", snapshot.wifiWakeupEnabled)?.let {
+            steps += it
+        }
+
+        if (snapshot.bluetoothOn == true && !snapshot.btWasKeptOn) {
+            steps += CommandStep("Restore Bluetooth ON", "svc bluetooth enable && settings put global bluetooth_on 1")
+        }
+        buildRestoreSettingStep("Restore ble_scan_always_enabled", "global", "ble_scan_always_enabled", snapshot.bleScanAlwaysEnabled)?.let {
+            steps += it
+        }
+        buildRestoreSettingStep("Restore bluetooth_disable_absolute_volume", "global", "bluetooth_disable_absolute_volume", snapshot.bluetoothDisableAbsoluteVolume)?.let {
+            steps += it
+        }
+
+        if (snapshot.nfcOn == true) {
+            steps += CommandStep("Restore NFC ON", "svc nfc enable")
+        }
+        buildRestoreSettingStep("Restore location_mode", "secure", "location_mode", snapshot.locationMode)?.let {
+            steps += it
+        }
+        buildRestoreSettingStep("Restore location_global_kill_switch", "global", "location_global_kill_switch", snapshot.locationGlobalKillSwitch)?.let {
+            steps += it
+        }
+
+        if (snapshot.mobileDataOn == false) {
+            steps += CommandStep("Restore Mobile Data OFF", "svc data disable && settings put global mobile_data 0")
+        }
+
+        return steps
+    }
+
+    fun parseSettingValue(result: ShellResult): String? {
+        if (!result.isSuccess) return null
+        val trimmed = result.stdout.trim()
+        if (trimmed.isEmpty()) return null
+        return if (trimmed == "null") BoostSnapshot.UNSET else trimmed
+    }
+
+    fun parsePropValue(result: ShellResult): String? {
+        if (!result.isSuccess) return null
+        val trimmed = result.stdout.trim()
+        return if (trimmed.isEmpty()) BoostSnapshot.UNSET else trimmed
+    }
+
+    fun parseNfcEnabled(dumpsysOutput: String): Boolean? {
+        val mState = Regex("""mState\s*=\s*([a-zA-Z_]+)""", RegexOption.IGNORE_CASE)
+            .find(dumpsysOutput)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.lowercase()
+        return when (mState) {
+            "on", "turning_on" -> true
+            "off", "turning_off" -> false
+            else -> null
+        }
+    }
+
+    fun parseDeviceIdleWhitelisted(whitelistOutput: String, packageName: String): Boolean? {
+        if (whitelistOutput.isBlank()) return null
+        return whitelistOutput.lines().any { line ->
+            val parts = line.split(',')
+            parts.size >= 2 && parts[1].trim() == packageName
+        }
+    }
+
+    fun parseStandbyBucketName(rawOutput: String): String? {
+        val code = rawOutput.trim().toIntOrNull() ?: return null
+        return when (code) {
+            10 -> "active"
+            20 -> "working_set"
+            30 -> "frequent"
+            40 -> "rare"
+            45 -> "restricted"
+            else -> null
+        }
+    }
+
+    fun parseSysctlValue(result: ShellResult): String? {
+        if (!result.isSuccess) return null
+        val trimmed = result.stdout.trim()
+        return trimmed.takeIf { it.isNotEmpty() && it.all { ch -> ch.isDigit() } }
     }
 
     fun buildLaunchGameCommand(config: BoostConfig): String {
         val pkg = sanitizeIdentifier(config.targetPackage, "com.krafton.bgmilite")
         val activity = sanitizeIdentifier(config.targetActivity, "com.epicgames.ue4.SplashActivity")
-        return "am start -n $pkg/$activity || monkey -p $pkg -c android.intent.category.LAUNCHER 1"
+        val component = shellQuote("$pkg/$activity")
+        val qPkg = shellQuote(pkg)
+        return "am start -n $component || monkey -p $qPkg -c android.intent.category.LAUNCHER 1"
     }
+
+    fun buildSysfsProbeCommand(paths: List<String>): String {
+        val checks = paths.joinToString(" ") { p ->
+            val qp = shellQuote(p)
+            "if [ -r $qp ]; then cat $qp && exit 0; fi;"
+        }
+        return "$checks echo N/A"
+    }
+
+    fun buildSinglePingCommand(host: String = TelemetryThresholds.PING_HOST): String =
+        "ping -c 1 -W 1 ${shellQuote(host)}"
 
     // ─── TELEMETRY & RADIO PARSERS ─────────────────────────────────────────────
 
+    fun parseThermalTemperature(thermalOutput: String, sensorType: ThermalSensorType): Float? =
+        parseThermalTemperatureInternal(thermalOutput, sensorType.mType, sensorType.sensorName)
+
     fun parseThermalTemperature(thermalOutput: String, sensorName: String): Float? {
-        val halIndex = thermalOutput.indexOf("Current temperatures from HAL:")
+        val mapped = ThermalSensorType.fromNameOrNull(sensorName)
+        return parseThermalTemperatureInternal(thermalOutput, mapped?.mType, sensorName)
+    }
+
+    private fun parseThermalTemperatureInternal(
+        thermalOutput: String,
+        mType: Int?,
+        fallbackSensorName: String
+    ): Float? {
+        val halMarker = "Current temperatures from HAL:"
+        val halIndex = thermalOutput.indexOf(halMarker)
         val lines = if (halIndex >= 0) {
-            thermalOutput.substring(halIndex).lines().take(25)
+            thermalOutput.substring(halIndex + halMarker.length)
+                .lines()
+                .dropWhile { it.isBlank() }
+                .takeWhile { line ->
+                    val t = line.trim()
+                    t.isNotEmpty() && !t.startsWith("Current ") && !t.startsWith("Cached ")
+                }
         } else {
             thermalOutput.lines()
         }
-        val nameRegex = Regex("""\bmName=${Regex.escape(sensorName)}\b""")
-        val valueRegex = Regex("""\bmValue=([0-9]+(?:\.[0-9]+)?)""")
-        val matchingLine = lines.firstOrNull { nameRegex.containsMatchIn(it) } ?: return null
-        return valueRegex.find(matchingLine)?.groupValues?.getOrNull(1)?.toFloatOrNull()
+
+        val tempLines = lines.filter { it.contains("Temperature{") || it.contains("mValue=") }
+        val valueRegex = Regex("""\bmValue=([+-]?[0-9]+(?:\.[0-9]+)?)""")
+
+        fun extractValidValue(line: String): Float? {
+            val v = valueRegex.find(line)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: return null
+            return v.takeIf { it in 0f..150f }
+        }
+
+        if (mType != null) {
+            val typeRegex = Regex("""\bmType=$mType\b""")
+            val byType = tempLines.filter { typeRegex.containsMatchIn(it) }
+                .mapNotNull(::extractValidValue)
+                .maxOrNull()
+            if (byType != null) return byType
+        }
+
+        val nameRegex = Regex("""\bmName=([^,}\s]+)""", RegexOption.IGNORE_CASE)
+        return tempLines.filter { line ->
+            val name = nameRegex.find(line)?.groupValues?.getOrNull(1).orEmpty()
+            name.contains(fallbackSensorName, ignoreCase = true)
+        }.mapNotNull(::extractValidValue).maxOrNull()
     }
 
     fun parseThermalLevel(thermalOutput: String): Int {
@@ -362,16 +572,29 @@ object CommandScripts {
         return regex.find(gameListOutput)?.groupValues?.getOrNull(1)?.trim() ?: "unknown"
     }
 
-    fun parseCpuFreqs(freqsRaw: String, maxFreqRaw: String): Triple<List<Long>, Long?, Boolean> {
-        val freqs = freqsRaw.split(',', '\n', ' ')
+    fun parseCpuFreqs(
+        curFreqsRaw: String,
+        scalingMaxRaw: String,
+        cpuinfoMaxRaw: String = ""
+    ): Triple<List<Long>, Long?, Boolean> {
+        val curFreqs = curFreqsRaw.split(',', '\n', ' ')
             .mapNotNull { it.trim().toLongOrNull() }
-        val maxFreq = maxFreqRaw.trim().toLongOrNull()
-        val throttled = if (freqs.isNotEmpty() && maxFreq != null && maxFreq > 0L) {
-            freqs.first() < (maxFreq * 70L / 100L)
+        val scalingMaxFreqs = scalingMaxRaw.split(',', '\n', ' ')
+            .mapNotNull { it.trim().toLongOrNull() }
+        val cpuinfoMaxFreqs = cpuinfoMaxRaw.split(',', '\n', ' ')
+            .mapNotNull { it.trim().toLongOrNull() }
+
+        val displayMax = scalingMaxFreqs.maxOrNull() ?: cpuinfoMaxFreqs.maxOrNull()
+        val throttled = if (scalingMaxFreqs.isNotEmpty() && cpuinfoMaxFreqs.isNotEmpty()) {
+            scalingMaxFreqs.zip(cpuinfoMaxFreqs).any { (scalingMax, cpuinfoMax) ->
+                cpuinfoMax > 0L &&
+                    scalingMax > 0L &&
+                    scalingMax < (cpuinfoMax * TelemetryThresholds.CPU_THROTTLE_CAP_RATIO_PCT / 100L)
+            }
         } else {
             false
         }
-        return Triple(freqs, maxFreq, throttled)
+        return Triple(curFreqs, displayMax, throttled)
     }
 
     fun parseTopCpuHogs(topOutput: String, targetPackage: String): List<CpuHogProcess> {
@@ -392,17 +615,25 @@ object CommandScripts {
         return hogs.sortedByDescending { it.cpuPercent }.take(5)
     }
 
-    fun parseAudioAndBluetooth(
+    fun detectBluetoothConnection(
         btOnRaw: String,
         audioOutput: String,
         btManagerOutput: String
-    ): Triple<Boolean, String, String> {
-        val btOn = btOnRaw.trim() == "1"
-        if (!btOn) {
-            return Triple(false, "Disconnected (Bluetooth OFF)", "Phone Speaker")
+    ): BtConnectionDetection {
+        val btTrim = btOnRaw.trim()
+        if (btTrim == "0") return BtConnectionDetection.DISCONNECTED
+        if (btTrim != "1") return BtConnectionDetection.UNCERTAIN
+        if (audioOutput.isBlank() || btManagerOutput.isBlank()) {
+            return BtConnectionDetection.UNCERTAIN
+        }
+        if (audioOutput.contains("Permission Denial", ignoreCase = true) ||
+            btManagerOutput.contains("Permission Denial", ignoreCase = true) ||
+            btManagerOutput.contains("Can't find service", ignoreCase = true)
+        ) {
+            return BtConnectionDetection.UNCERTAIN
         }
 
-        val activeRoute = Regex("""Devices:\s*(speaker|bt_a2dp|headset|headphone)""")
+        val activeRoute = Regex("""Devices:\s*(speaker|bt_a2dp|bt_sco|ble_headset|headset|headphone)""")
             .findAll(audioOutput)
             .lastOrNull()
             ?.groupValues
@@ -415,7 +646,45 @@ object CommandScripts {
             ?.getOrNull(1)
             ?.trim()
 
-        val managerConnected = btManagerOutput.contains("state=connected", ignoreCase = true)
+        val managerConnected = btManagerOutput.contains("state=connected", ignoreCase = true) ||
+            Regex("""mConnectionState\s*=\s*2\b""").containsMatchIn(btManagerOutput) ||
+            Regex("""ConnectionState:\s*CONNECTED\b""", RegexOption.IGNORE_CASE).containsMatchIn(btManagerOutput) ||
+            Regex("""(?:A2dp|Headset|LeAudio)StateMachine.*Connected""", RegexOption.IGNORE_CASE).containsMatchIn(btManagerOutput)
+
+        val connected = !a2dpName.isNullOrEmpty() ||
+            managerConnected ||
+            activeRoute == "bt_a2dp" ||
+            activeRoute == "bt_sco" ||
+            activeRoute == "ble_headset"
+
+        return if (connected) BtConnectionDetection.CONNECTED else BtConnectionDetection.DISCONNECTED
+    }
+
+    fun parseAudioAndBluetooth(
+        btOnRaw: String,
+        audioOutput: String,
+        btManagerOutput: String
+    ): Triple<Boolean, String, String> {
+        val btOn = btOnRaw.trim() == "1"
+        if (!btOn) {
+            return Triple(false, "Disconnected (Bluetooth OFF)", "Phone Speaker")
+        }
+
+        val detection = detectBluetoothConnection(btOnRaw, audioOutput, btManagerOutput)
+
+        val activeRoute = Regex("""Devices:\s*(speaker|bt_a2dp|bt_sco|ble_headset|headset|headphone)""")
+            .findAll(audioOutput)
+            .lastOrNull()
+            ?.groupValues
+            ?.getOrNull(1)
+            .orEmpty()
+
+        val a2dpName = Regex("""type:0x80\s*\(bt_a2dp\).*?name:([^\s]+(?:\s+[^\s]+)*?)\s+addr:""")
+            .find(audioOutput)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+
         val managerName = Regex("""name:\s*(.+)""")
             .find(btManagerOutput)
             ?.groupValues
@@ -423,15 +692,19 @@ object CommandScripts {
             ?.trim()
 
         val btName = a2dpName?.takeIf { it.isNotEmpty() } ?: managerName?.takeIf { it.isNotEmpty() }
-        val connected = !a2dpName.isNullOrEmpty() || managerConnected || activeRoute == "bt_a2dp"
+        val connected = detection == BtConnectionDetection.CONNECTED
 
         return when {
-            !btName.isNullOrEmpty() && activeRoute == "bt_a2dp" ->
+            detection == BtConnectionDetection.UNCERTAIN ->
+                Triple(false, "Detection Uncertain (Bluetooth kept ON)", "Phone Speaker")
+            !btName.isNullOrEmpty() && (activeRoute == "bt_a2dp" || activeRoute == "bt_sco" || activeRoute == "ble_headset") ->
                 Triple(true, "$btName (Connected & Active)", "Bluetooth A2DP Stereo")
             !btName.isNullOrEmpty() ->
                 Triple(connected, "$btName (Paired, Audio on ${activeRoute.ifEmpty { "Speaker" }})", "Phone Speaker")
+            connected ->
+                Triple(true, "Bluetooth Audio Connected", "Bluetooth A2DP Stereo")
             else ->
-                Triple(connected, "None Connected (Bluetooth ON)", "Phone Speaker")
+                Triple(false, "None Connected (Bluetooth ON)", "Phone Speaker")
         }
     }
 
@@ -443,6 +716,7 @@ object CommandScripts {
         audioOutput: String,
         btManagerOutput: String
     ): RadioStatus {
+        val detection = detectBluetoothConnection(btOnRaw, audioOutput, btManagerOutput)
         val (btConnected, btLabel, _) = parseAudioAndBluetooth(btOnRaw, audioOutput, btManagerOutput)
         val btName = btLabel.takeIf { btConnected }?.substringBefore(" (")
         val locInt = locationModeRaw.trim().toIntOrNull() ?: 0
@@ -453,6 +727,7 @@ object CommandScripts {
             locationOn = locInt > 0,
             btDeviceName = btName,
             btConnected = btConnected,
+            btDetection = detection,
             lastUpdatedMs = System.currentTimeMillis()
         )
     }
@@ -471,9 +746,12 @@ object CommandScripts {
         }
 
         val throttleCount = snapshots.count { it.cpuThrottled || it.thermalLevel >= 2 }
-        val highTempCount = snapshots.count { (it.cpuTempC ?: 0f) > 45f || (it.skinTempC ?: 0f) > 42f }
-        val highPingCount = snapshots.count { (it.pingMs ?: 0f) > 80f }
-        val highJankCount = snapshots.count { (it.jankyFrames ?: 0) > 10 }
+        val highTempCount = snapshots.count {
+            (it.cpuTempC ?: 0f) > TelemetryThresholds.CPU_HIGH_TEMP_C ||
+                (it.skinTempC ?: 0f) > TelemetryThresholds.SKIN_HIGH_TEMP_C
+        }
+        val highPingCount = snapshots.count { (it.pingMs ?: 0f) > TelemetryThresholds.HIGH_PING_MS }
+        val highJankCount = snapshots.count { (it.jankyFrames ?: 0) > TelemetryThresholds.HIGH_UI_JANK_FRAMES }
 
         val hogCounts = mutableMapOf<String, Int>()
         snapshots.forEach { snap ->
@@ -497,7 +775,7 @@ object CommandScripts {
             findings += DiagnosticFinding(
                 severity = FindingSeverity.WARNING,
                 category = "HIGH TEMPERATURE",
-                summary = "CPU > 45°C or Skin > 42°C in $highTempCount snapshots",
+                summary = "CPU > ${TelemetryThresholds.CPU_HIGH_TEMP_C.toInt()}°C or Skin > ${TelemetryThresholds.SKIN_HIGH_TEMP_C.toInt()}°C in $highTempCount snapshots",
                 recommendation = "Remove phone case while gaming and ensure Boost thermal profile is active."
             )
         }
@@ -505,16 +783,16 @@ object CommandScripts {
             findings += DiagnosticFinding(
                 severity = FindingSeverity.WARNING,
                 category = "NETWORK LATENCY",
-                summary = "Ping exceeded 80ms in $highPingCount snapshots",
+                summary = "Ping exceeded ${TelemetryThresholds.HIGH_PING_MS.toInt()}ms in $highPingCount snapshots",
                 recommendation = "Enable RadioOff mode + 1.1.1.1 Private DNS and disable WiFi/BLE background scans."
             )
         }
         if (highJankCount > 2) {
             findings += DiagnosticFinding(
-                severity = FindingSeverity.WARNING,
-                category = "FPS JANK",
-                summary = "Janky frames > 10 in $highJankCount snapshots",
-                recommendation = "Freeze background CPU hogs, trim RAM caches, and keep 0.65x downscale active."
+                severity = FindingSeverity.INFO,
+                category = "UI-THREAD FRAMES",
+                summary = "UI-thread frames (not game FPS): janky UI frames > ${TelemetryThresholds.HIGH_UI_JANK_FRAMES} in $highJankCount snapshots",
+                recommendation = "Measures Android HWUI overlay/UI frames only, not UE4 OpenGL/Vulkan game FPS."
             )
         }
         if (topHog != null) {

@@ -38,6 +38,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.airforce.boost.engine.TelemetryThresholds
 import com.airforce.boost.ui.AirForceViewModel
 import com.airforce.boost.ui.components.AdbConnectDialog
 import com.airforce.boost.ui.components.MetricTile
@@ -219,8 +220,8 @@ fun CommandScreen(viewModel: AirForceViewModel) {
                     label = "CPU Temp",
                     value = telemetry.cpuTempC?.let { "${it}°C" } ?: "--°C",
                     accent = when {
-                        (telemetry.cpuTempC ?: 0f) >= 45f -> AirForceColors.ThermalCrimson
-                        (telemetry.cpuTempC ?: 0f) >= 40f -> AirForceColors.AmberAlert
+                        (telemetry.cpuTempC ?: 0f) >= TelemetryThresholds.CPU_HIGH_TEMP_C -> AirForceColors.ThermalCrimson
+                        (telemetry.cpuTempC ?: 0f) >= TelemetryThresholds.CPU_WARM_TEMP_C -> AirForceColors.AmberAlert
                         else -> AirForceColors.TacticalEmerald
                     },
                     modifier = Modifier.weight(1f)
@@ -229,7 +230,8 @@ fun CommandScreen(viewModel: AirForceViewModel) {
                     label = "Skin Temp",
                     value = telemetry.skinTempC?.let { "${it}°C" } ?: "--°C",
                     accent = when {
-                        (telemetry.skinTempC ?: 0f) >= 42f -> AirForceColors.ThermalCrimson
+                        (telemetry.skinTempC ?: 0f) >= TelemetryThresholds.SKIN_HIGH_TEMP_C -> AirForceColors.ThermalCrimson
+                        (telemetry.skinTempC ?: 0f) >= TelemetryThresholds.SKIN_WARM_TEMP_C -> AirForceColors.AmberAlert
                         else -> AirForceColors.AfterburnerCyan
                     },
                     modifier = Modifier.weight(1f)
@@ -279,11 +281,20 @@ fun CommandScreen(viewModel: AirForceViewModel) {
                 )
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
                 ModuleToggleRow(
-                    title = "Low-Latency Network & 1.1.1.1 DNS",
-                    subtitle = "WiFi background scan off, WiFi power save off, Cloudflare DNS",
+                    title = "Low-Latency WiFi Scan & Power Save",
+                    subtitle = "Disables WiFi background scanning & WiFi power save",
                     checked = config.networkDnsFix,
                     onCheckedChange = { checked ->
                         viewModel.updateConfig { it.copy(networkDnsFix = checked) }
+                    }
+                )
+                HorizontalDivider(color = AirForceColors.HairlineBorder)
+                ModuleToggleRow(
+                    title = "Cloudflare 1.1.1.1 Private DNS (Opt-in)",
+                    subtitle = "Sets Private DNS to one.one.one.one during Boost (restored on Cool-Down)",
+                    checked = config.cloudflarePrivateDns,
+                    onCheckedChange = { checked ->
+                        viewModel.updateConfig { it.copy(cloudflarePrivateDns = checked) }
                     }
                 )
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
@@ -297,8 +308,8 @@ fun CommandScreen(viewModel: AirForceViewModel) {
                 )
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
                 ModuleToggleRow(
-                    title = "Freeze CPU Hogs",
-                    subtitle = "Stops auto-sync, GMS workers, Google Assistant & social apps",
+                    title = "Freeze CPU Hogs (Opt-in)",
+                    subtitle = "Kills GMS workers, Google App & background social apps",
                     checked = config.freezeCpuHogs,
                     onCheckedChange = { checked ->
                         viewModel.updateConfig { it.copy(freezeCpuHogs = checked) }
@@ -324,8 +335,8 @@ fun CommandScreen(viewModel: AirForceViewModel) {
                 )
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
                 ModuleToggleRow(
-                    title = "Auto RadioOff on Boost",
-                    subtitle = "Kills NFC/GPS/BLE scan interference (keeps WiFi ON for Wireless ADB & Mobile Data ON)",
+                    title = "Auto RadioOff on Boost (Opt-in)",
+                    subtitle = "Kills NFC/GPS/BLE scan interference (keeps WiFi ON for Wireless ADB)",
                     checked = config.autoRadioOffOnBoost,
                     onCheckedChange = { checked ->
                         viewModel.updateConfig { it.copy(autoRadioOffOnBoost = checked) }
@@ -333,8 +344,8 @@ fun CommandScreen(viewModel: AirForceViewModel) {
                 )
                 HorizontalDivider(color = AirForceColors.HairlineBorder)
                 ModuleToggleRow(
-                    title = "RAM Trim & Cached-Apps Freezer",
-                    subtitle = "Trims 512MB caches (+ kernel VM sysctl when rooted)",
+                    title = "RAM Trim & Network Unrestrict",
+                    subtitle = "Trims 512MB app caches & disables restricted networking",
                     checked = config.ramCleanup,
                     onCheckedChange = { checked ->
                         viewModel.updateConfig { it.copy(ramCleanup = checked) }

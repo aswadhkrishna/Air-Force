@@ -7,7 +7,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
@@ -27,7 +29,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.airforce.boost.ui.AirForceViewModel
+import com.airforce.boost.ui.components.DirtyRestoreBanner
 import com.airforce.boost.ui.screens.CommandScreen
 import com.airforce.boost.ui.screens.RadioOffScreen
 import com.airforce.boost.ui.screens.SettingsLogsScreen
@@ -76,6 +81,8 @@ private enum class NavTab(val label: String, val icon: ImageVector) {
 private fun AirForceShell(viewModel: AirForceViewModel) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val tabs = NavTab.entries
+    val dirtyRestoreState by viewModel.dirtyRestoreState.collectAsStateWithLifecycle()
+    val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
     Scaffold(
         containerColor = AirForceColors.ObsidianBg,
@@ -103,17 +110,34 @@ private fun AirForceShell(viewModel: AirForceViewModel) {
             }
         }
     ) { innerPadding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(AirForceColors.ObsidianBg)
                 .padding(innerPadding)
         ) {
-            when (tabs[selectedTab]) {
-                NavTab.COMMAND -> CommandScreen(viewModel)
-                NavTab.RADIO -> RadioOffScreen(viewModel)
-                NavTab.TELEMETRY -> TelemetryScreen(viewModel)
-                NavTab.CONFIG -> SettingsLogsScreen(viewModel)
+            if (dirtyRestoreState.showBanner) {
+                DirtyRestoreBanner(
+                    state = dirtyRestoreState,
+                    isBusy = isBusy,
+                    onRestoreNow = viewModel::restoreDirtyState,
+                    onDismiss = viewModel::dismissDirtyBanner,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                when (tabs[selectedTab]) {
+                    NavTab.COMMAND -> CommandScreen(viewModel)
+                    NavTab.RADIO -> RadioOffScreen(viewModel)
+                    NavTab.TELEMETRY -> TelemetryScreen(viewModel)
+                    NavTab.CONFIG -> SettingsLogsScreen(viewModel)
+                }
             }
         }
     }
