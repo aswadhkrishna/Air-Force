@@ -407,9 +407,9 @@ fun AdbConnectionPanel(
             OutlinedTextField(
                 value = connectPortInput,
                 onValueChange = { applyFormState(currentFormState().withConnectPortChanged(it)) },
-                label = { Text("Connect Port (e.g. 5555)") },
+                label = { Text("Port or IP:Port (e.g. 5555)") },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                 modifier = Modifier
                     .weight(1f)
                     .onFocusChanged { connectPortFocused = it.isFocused }

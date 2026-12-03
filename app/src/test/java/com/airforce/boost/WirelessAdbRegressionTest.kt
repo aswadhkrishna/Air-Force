@@ -462,6 +462,37 @@ class WirelessAdbRegressionTest {
         assertTrue(manager.execShell("settings get global low_power").isSuccess)
     }
 
+    // ─── 13. Direct IP:Port input preservation & parsing ─────────────────────
+
+    @Test
+    fun directConnectField_preservesIpAndPortAndConnectsToParsedEndpoint() = runBlocking {
+        var form = AdbEndpointFormState()
+        form = form.withConnectPortChanged("10.76.174.147:35867")
+        assertEquals("10.76.174.147:35867", form.connectPortInput)
+        assertTrue(form.connectPortManualOverride)
+
+        val backend = FakeAdbBackend { dest ->
+            if (dest.endsWith("id -u")) {
+                FakeStream(shellV2Frame(AdbShellV2Protocol.ID_STDOUT, "2000\n") + shellV2ExitFrame(0))
+            } else {
+                FakeStream(shellV2ExitFrame(0))
+            }
+        }
+        val manager = newManager(backend)
+
+        val res = manager.connectDirect("127.0.0.1", form.connectPortInput)
+        assertTrue("Expected IP:port direct connect to succeed, got: ${res.exceptionOrNull()}", res.isSuccess)
+        assertEquals("10.76.174.147", backend.hostAddress)
+        assertEquals(35867, backend.lastConnectPort)
+        assertEquals("10.76.174.147", manager.adbState.value.connectedHost)
+        assertEquals(35867, manager.adbState.value.connectedPort)
+
+        assertTrue(manager.connectDirect("10.76.174.147:35867", "").isSuccess)
+        assertTrue(manager.connectDirect("127.0.0.1", "10.76.174.147").isFailure)
+        assertTrue(manager.connectDirect("127.0.0.1", ":35867").isFailure)
+        assertTrue(manager.connectDirect("127.0.0.1", "10.76.174.147:99999").isFailure)
+    }
+
     // ─── Helpers ─────────────────────────────────────────────────────────────
 
     private fun newManager(backend: DirectAdbManager.AdbTransportBackend): DirectAdbManager {

@@ -274,15 +274,18 @@ class DirectAdbManager internal constructor(
         }
 
         // Never treat the pairing port as the ADB connection port.
-        val explicitConnectPort = connectPortText.trim().toIntOrNull()?.takeIf { it in 1..65535 && it != port }
-        if (explicitConnectPort != null) {
-            val explicitRes = connectDirect(host, explicitConnectPort.toString())
+        val explicitConnect = connectPortText.trim()
+            .takeIf { it.isNotEmpty() }
+            ?.let { resolveDirectEndpoint(host, it) }
+            ?.takeIf { it.port != port }
+        if (explicitConnect != null) {
+            val explicitRes = connectDirect(explicitConnect.host, explicitConnect.port.toString())
             if (explicitRes.isSuccess) return@withContext explicitRes
             val cause = unwrapException(explicitRes.exceptionOrNull())
             if (cause !is ConnectException && cause !is SocketTimeoutException) {
                 return@withContext prefixPairingSuccessOnConnectFailure("$host:$port", explicitRes)
             }
-            logger("ADB", LogLevel.WARN, "Entered connect port $explicitConnectPort was stale; refreshing mDNS discovery...")
+            logger("ADB", LogLevel.WARN, "Entered connect endpoint ${explicitConnect.host}:${explicitConnect.port} was stale; refreshing mDNS discovery...")
         }
 
         val discoveredPort = _adbState.value.discoveredConnectPort?.takeIf { it in 1..65535 && it != port }
@@ -316,14 +319,14 @@ class DirectAdbManager internal constructor(
     }
 
     suspend fun connectDirect(hostInput: String, portText: String): Result<String> = withContext(Dispatchers.IO) {
-        val host = hostInput.trim().ifEmpty { "127.0.0.1" }
-        val port = portText.trim().toIntOrNull()
-
-        if (port == null || port !in 1..65535) {
-            val msg = "Invalid connect port '$portText'. Enter the Wireless Debugging port (or 5555 for TCP ADB)."
+        val resolved = resolveDirectEndpoint(hostInput, portText)
+        if (resolved == null) {
+            val msg = "Invalid connect target '$portText'. Enter a Wireless Debugging port (e.g. 5555) or IP:port (e.g. 10.76.174.147:35867)."
             failAdbState(msg)
             return@withContext Result.failure(IllegalArgumentException(msg))
         }
+        val host = resolved.host
+        val port = resolved.port
 
         val knownPairingPort = _adbState.value.discoveredPairingPort
         if (knownPairingPort != null && port == knownPairingPort && port != _adbState.value.discoveredConnectPort) {
@@ -756,8 +759,59 @@ class DirectAdbManager internal constructor(
         }
     }
 
+    internal data class ResolvedEndpoint(
+        val host: String,
+        val port: Int
+    )
+
     companion object {
         const val EXPECTED_ADB_SHELL_UID = 2000
         private const val DISCOVERY_TIMEOUT_MS = 6_000L
+
+        internal fun parseHostAndPort(raw: String): Pair<String, Int>? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val hostPart: String
+            val portPart: String
+            if (trimmed.startsWith("[")) {
+                val closeIdx = trimmed.indexOf(']')
+                if (closeIdx <= 1 || closeIdx + 1 >= trimmed.length || trimmed[closeIdx + 1] != ':') {
+                    return null
+                }
+                hostPart = trimmed.substring(1, closeIdx).trim()
+                portPart = trimmed.substring(closeIdx + 2).trim()
+            } else {
+                val firstColon = trimmed.indexOf(':')
+                val lastColon = trimmed.lastIndexOf(':')
+                if (firstColon <= 0 || firstColon != lastColon) {
+                    return null
+                }
+                hostPart = trimmed.substring(0, firstColon).trim()
+                portPart = trimmed.substring(firstColon + 1).trim()
+            }
+            if (hostPart.isEmpty() || hostPart.any { it.isWhitespace() }) return null
+            val port = portPart.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            return hostPart to port
+        }
+
+        internal fun resolveDirectEndpoint(hostInput: String, portOrEndpointText: String): ResolvedEndpoint? {
+            val trimmedTarget = portOrEndpointText.trim()
+            val trimmedHost = hostInput.trim()
+            val hostFromHostField = parseHostAndPort(trimmedHost)?.first ?: trimmedHost
+
+            if (trimmedTarget.isEmpty()) {
+                val parsedHostField = parseHostAndPort(trimmedHost) ?: return null
+                return ResolvedEndpoint(parsedHostField.first, parsedHostField.second)
+            }
+
+            val parsedTarget = parseHostAndPort(trimmedTarget)
+            if (parsedTarget != null) {
+                return ResolvedEndpoint(parsedTarget.first, parsedTarget.second)
+            }
+
+            val port = trimmedTarget.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            val host = hostFromHostField.ifEmpty { "127.0.0.1" }
+            return ResolvedEndpoint(host, port)
+        }
     }
 }
